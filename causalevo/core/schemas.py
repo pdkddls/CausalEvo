@@ -12,6 +12,7 @@ def utc_now_iso() -> str:
 
 DEFAULT_NON_RECOVERABLE_BOUNDARIES: list[str] = [
     "Files matched by .gitignore (e.g., __pycache__, .pytest_cache, local build caches)",
+    "Symlinks outside workspace or untracked symlinks (rejected by security policy)",
     "OS/system-level mutations outside workspace (pip install, apt-get, /tmp, /etc, daemons)",
     "External network side effects (mitigated via network-disabled containers in eval)",
 ]
@@ -45,6 +46,8 @@ class BudgetLimits(BaseModel):
 class BudgetEntry(BaseModel):
     entry_id: str
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     step_idx: int
     role: str
     phase: Literal["baseline", "intervention", "control", "ranking", "eval"] = "baseline"
@@ -63,6 +66,8 @@ class BudgetEntry(BaseModel):
 
 class BudgetSummary(BaseModel):
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     input_tokens: int = 0
     cached_input_tokens: int = 0
     output_tokens: int = 0
@@ -75,6 +80,7 @@ class BudgetSummary(BaseModel):
     step_count: int = 0
     remaining_tokens: int = 0
     remaining_cost_usd: float = 0.0
+    remaining_steps: int = 0
     is_exhausted: bool = False
 
 
@@ -83,21 +89,26 @@ class Checkpoint(BaseModel):
 
     checkpoint_id: str
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     parent_checkpoint_id: str | None = None
     step_idx: int
     role: str
     created_at: str = Field(default_factory=utc_now_iso)
     image_digest: str
     source_repo_path: str
+    vault_repo_path: str = ""
     base_commit: str
     workspace_tree_oid: str
     real_index_tree_oid: str
     pinned_ref: str
     untracked_manifest: list[UntrackedFileRecord] = Field(default_factory=list)
     artifact_hashes: list[str] = Field(default_factory=list)
+    authorized_artifacts_by_role: dict[str, list[str]] = Field(default_factory=dict)
     workspace_content_hash: str
     message_prefix: list[dict[str, Any]] = Field(default_factory=list)
     handoff_payload: dict[str, Any] | None = None
+    fsm_state: dict[str, Any] = Field(default_factory=dict)
     remaining_budget: dict[str, Any] = Field(default_factory=dict)
     model_config_snapshot: dict[str, Any] = Field(default_factory=dict)
     tool_config_snapshot: dict[str, Any] = Field(default_factory=dict)
@@ -108,6 +119,9 @@ class Checkpoint(BaseModel):
 
 class RunRecord(BaseModel):
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
+    parent_checkpoint_id: str | None = None
     task_id: str
     repo: str
     split: Literal["train", "val", "test", "smoke"] = "smoke"
@@ -124,6 +138,8 @@ class RunRecord(BaseModel):
 class StepEvent(BaseModel):
     step_id: str
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     step_idx: int
     role: str
     pre_checkpoint_id: str | None = None
@@ -228,10 +244,15 @@ class ToolAccessEdge(BaseModel):
 
     edge_id: str
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     step_idx: int
+    source_step_id: str = ""
     role: str
     tool_name: str
-    access_kind: Literal["read", "write", "symbol_parse", "test", "artifact_read", "denied"]
+    access_kind: Literal[
+        "read", "write", "write_failed", "symbol_parse", "test", "artifact_read", "denied"
+    ]
     target_path: str | None = None
     symbol_name: str | None = None
     artifact_sha256: str | None = None
@@ -241,9 +262,11 @@ class ToolAccessEdge(BaseModel):
         "write_after_read",
         "file_access",
         "symbol_ast",
+        "failed_attempt",
         "security_denial",
     ] = "file_access"
     allowed: bool = True
+    succeeded: bool = True
     duration_ms: float = 0.0
     error: str = ""
     timestamp: str = Field(default_factory=utc_now_iso)
@@ -252,6 +275,8 @@ class ToolAccessEdge(BaseModel):
 class MCPAuditRecord(BaseModel):
     audit_id: str
     run_id: str
+    root_run_id: str = ""
+    branch_id: str = "main"
     step_idx: int
     role: str
     tool_name: str
@@ -275,4 +300,3 @@ class ContextMetrics(BaseModel):
     masked_observations: int = 0
     offloaded_artifacts: int = 0
     recalled_artifacts: int = 0
-

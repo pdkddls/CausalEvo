@@ -23,6 +23,8 @@ PRAGMA foreign_keys=ON;
 
 CREATE TABLE IF NOT EXISTS runs (
     run_id TEXT PRIMARY KEY,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     task_id TEXT NOT NULL,
     repo TEXT NOT NULL,
     split TEXT NOT NULL,
@@ -35,10 +37,13 @@ CREATE TABLE IF NOT EXISTS runs (
     finished_at TEXT,
     payload_json TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS idx_runs_root ON runs(root_run_id, branch_id);
 
 CREATE TABLE IF NOT EXISTS checkpoints (
     checkpoint_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     parent_checkpoint_id TEXT,
     step_idx INTEGER NOT NULL,
     role TEXT NOT NULL,
@@ -48,10 +53,13 @@ CREATE TABLE IF NOT EXISTS checkpoints (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_checkpoints_run_step ON checkpoints(run_id, step_idx);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_root_branch ON checkpoints(root_run_id, branch_id, step_idx);
 
 CREATE TABLE IF NOT EXISTS steps (
     step_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     step_idx INTEGER NOT NULL,
     role TEXT NOT NULL,
     pre_checkpoint_id TEXT,
@@ -60,10 +68,13 @@ CREATE TABLE IF NOT EXISTS steps (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_steps_run_step ON steps(run_id, step_idx);
+CREATE INDEX IF NOT EXISTS idx_steps_root_branch ON steps(root_run_id, branch_id, step_idx);
 
 CREATE TABLE IF NOT EXISTS budget_ledger (
     entry_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     step_idx INTEGER NOT NULL,
     role TEXT NOT NULL,
     phase TEXT NOT NULL,
@@ -79,6 +90,7 @@ CREATE TABLE IF NOT EXISTS budget_ledger (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_budget_run ON budget_ledger(run_id);
+CREATE INDEX IF NOT EXISTS idx_budget_root ON budget_ledger(root_run_id, branch_id);
 
 CREATE TABLE IF NOT EXISTS recovery_records (
     record_id TEXT PRIMARY KEY,
@@ -107,6 +119,8 @@ CREATE TABLE IF NOT EXISTS policy_snapshots (
 CREATE TABLE IF NOT EXISTS mcp_audit (
     audit_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     step_idx INTEGER NOT NULL,
     role TEXT NOT NULL,
     tool_name TEXT NOT NULL,
@@ -115,21 +129,24 @@ CREATE TABLE IF NOT EXISTS mcp_audit (
     timestamp TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_mcp_audit_run ON mcp_audit(run_id, step_idx);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_run ON mcp_audit(run_id, branch_id, step_idx);
 
 CREATE TABLE IF NOT EXISTS tool_edges (
     edge_id TEXT PRIMARY KEY,
     run_id TEXT NOT NULL,
+    root_run_id TEXT NOT NULL,
+    branch_id TEXT NOT NULL,
     step_idx INTEGER NOT NULL,
     role TEXT NOT NULL,
     tool_name TEXT NOT NULL,
     access_kind TEXT NOT NULL,
     target_path TEXT,
     evidence_level TEXT NOT NULL,
+    succeeded INTEGER NOT NULL,
     timestamp TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
-CREATE INDEX IF NOT EXISTS idx_tool_edges_run ON tool_edges(run_id, step_idx);
+CREATE INDEX IF NOT EXISTS idx_tool_edges_run ON tool_edges(run_id, branch_id, step_idx);
 """
 
 
@@ -171,26 +188,31 @@ class SQLiteStore:
 
     # --- Runs ---
     def save_run(self, run: RunRecord) -> None:
+        root_id = run.root_run_id or run.run_id
+        normalized = run if run.root_run_id else run.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO runs
-                (run_id, task_id, repo, split, mode, policy_version, model_name, status, resolved, started_at, finished_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (run_id, root_run_id, branch_id, task_id, repo, split, mode, policy_version, model_name,
+                 status, resolved, started_at, finished_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    run.run_id,
-                    run.task_id,
-                    run.repo,
-                    run.split,
-                    run.mode,
-                    run.policy_version,
-                    run.model_name,
-                    run.status,
-                    None if run.resolved is None else int(run.resolved),
-                    run.started_at,
-                    run.finished_at,
-                    run.model_dump_json(),
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.task_id,
+                    normalized.repo,
+                    normalized.split,
+                    normalized.mode,
+                    normalized.policy_version,
+                    normalized.model_name,
+                    normalized.status,
+                    None if normalized.resolved is None else int(normalized.resolved),
+                    normalized.started_at,
+                    normalized.finished_at,
+                    normalized.model_dump_json(),
                 ),
             )
 
@@ -201,23 +223,28 @@ class SQLiteStore:
 
     # --- Checkpoints ---
     def save_checkpoint(self, ckpt: Checkpoint) -> None:
+        root_id = ckpt.root_run_id or ckpt.run_id
+        normalized = ckpt if ckpt.root_run_id else ckpt.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO checkpoints
-                (checkpoint_id, run_id, parent_checkpoint_id, step_idx, role, workspace_tree_oid, workspace_content_hash, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (checkpoint_id, run_id, root_run_id, branch_id, parent_checkpoint_id, step_idx, role,
+                 workspace_tree_oid, workspace_content_hash, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    ckpt.checkpoint_id,
-                    ckpt.run_id,
-                    ckpt.parent_checkpoint_id,
-                    ckpt.step_idx,
-                    ckpt.role,
-                    ckpt.workspace_tree_oid,
-                    ckpt.workspace_content_hash,
-                    ckpt.created_at,
-                    ckpt.model_dump_json(),
+                    normalized.checkpoint_id,
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.parent_checkpoint_id,
+                    normalized.step_idx,
+                    normalized.role,
+                    normalized.workspace_tree_oid,
+                    normalized.workspace_content_hash,
+                    normalized.created_at,
+                    normalized.model_dump_json(),
                 ),
             )
 
@@ -238,59 +265,74 @@ class SQLiteStore:
 
     # --- Steps ---
     def save_step(self, step: StepEvent) -> None:
+        root_id = step.root_run_id or step.run_id
+        normalized = step if step.root_run_id else step.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO steps
-                (step_id, run_id, step_idx, role, pre_checkpoint_id, action_type, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                (step_id, run_id, root_run_id, branch_id, step_idx, role, pre_checkpoint_id, action_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    step.step_id,
-                    step.run_id,
-                    step.step_idx,
-                    step.role,
-                    step.pre_checkpoint_id,
-                    step.action_type,
-                    step.timestamp,
-                    step.model_dump_json(),
+                    normalized.step_id,
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.step_idx,
+                    normalized.role,
+                    normalized.pre_checkpoint_id,
+                    normalized.action_type,
+                    normalized.timestamp,
+                    normalized.model_dump_json(),
                 ),
             )
 
-    def list_steps(self, run_id: str) -> list[StepEvent]:
+    def list_steps(self, run_id: str, *, branch_id: str | None = None) -> list[StepEvent]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT payload_json FROM steps WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
-                (run_id,),
-            ).fetchall()
+            if branch_id is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM steps WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM steps WHERE run_id = ? AND branch_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id, branch_id),
+                ).fetchall()
             return [StepEvent.model_validate_json(r["payload_json"]) for r in rows]
 
     # --- Budget Ledger ---
     def append_budget_entry(self, entry: BudgetEntry) -> None:
+        root_id = entry.root_run_id or entry.run_id
+        normalized = entry if entry.root_run_id else entry.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO budget_ledger
-                (entry_id, run_id, step_idx, role, phase, input_tokens, cached_input_tokens, output_tokens,
-                 model_cost_usd, sandbox_seconds, test_seconds, wall_clock_seconds, retry_count, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (entry_id, run_id, root_run_id, branch_id, step_idx, role, phase,
+                 input_tokens, cached_input_tokens, output_tokens, model_cost_usd,
+                 sandbox_seconds, test_seconds, wall_clock_seconds, retry_count, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    entry.entry_id,
-                    entry.run_id,
-                    entry.step_idx,
-                    entry.role,
-                    entry.phase,
-                    entry.input_tokens,
-                    entry.cached_input_tokens,
-                    entry.output_tokens,
-                    entry.model_cost_usd,
-                    entry.sandbox_seconds,
-                    entry.test_seconds,
-                    entry.wall_clock_seconds,
-                    entry.retry_count,
-                    entry.timestamp,
-                    entry.model_dump_json(),
+                    normalized.entry_id,
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.step_idx,
+                    normalized.role,
+                    normalized.phase,
+                    normalized.input_tokens,
+                    normalized.cached_input_tokens,
+                    normalized.output_tokens,
+                    normalized.model_cost_usd,
+                    normalized.sandbox_seconds,
+                    normalized.test_seconds,
+                    normalized.wall_clock_seconds,
+                    normalized.retry_count,
+                    normalized.timestamp,
+                    normalized.model_dump_json(),
                 ),
             )
 
@@ -299,6 +341,14 @@ class SQLiteStore:
             rows = conn.execute(
                 "SELECT payload_json FROM budget_ledger WHERE run_id = ? ORDER BY timestamp ASC",
                 (run_id,),
+            ).fetchall()
+            return [BudgetEntry.model_validate_json(r["payload_json"]) for r in rows]
+
+    def list_budget_entries_by_root(self, root_run_id: str) -> list[BudgetEntry]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM budget_ledger WHERE root_run_id = ? ORDER BY timestamp ASC",
+                (root_run_id,),
             ).fetchall()
             return [BudgetEntry.model_validate_json(r["payload_json"]) for r in rows]
 
@@ -388,62 +438,84 @@ class SQLiteStore:
 
     # --- W2: MCP Audit & Tool Access Edges ---
     def append_mcp_audit(self, record: MCPAuditRecord) -> None:
+        root_id = record.root_run_id or record.run_id
+        normalized = record if record.root_run_id else record.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO mcp_audit
-                (audit_id, run_id, step_idx, role, tool_name, allowed, succeeded, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (audit_id, run_id, root_run_id, branch_id, step_idx, role, tool_name, allowed, succeeded, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    record.audit_id,
-                    record.run_id,
-                    record.step_idx,
-                    record.role,
-                    record.tool_name,
-                    int(record.allowed),
-                    int(record.succeeded),
-                    record.timestamp,
-                    record.model_dump_json(),
+                    normalized.audit_id,
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.step_idx,
+                    normalized.role,
+                    normalized.tool_name,
+                    int(normalized.allowed),
+                    int(normalized.succeeded),
+                    normalized.timestamp,
+                    normalized.model_dump_json(),
                 ),
             )
 
-    def list_mcp_audits(self, run_id: str) -> list[MCPAuditRecord]:
+    def list_mcp_audits(self, run_id: str, *, branch_id: str | None = None) -> list[MCPAuditRecord]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT payload_json FROM mcp_audit WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
-                (run_id,),
-            ).fetchall()
+            if branch_id is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM mcp_audit WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM mcp_audit WHERE run_id = ? AND branch_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id, branch_id),
+                ).fetchall()
             return [MCPAuditRecord.model_validate_json(r["payload_json"]) for r in rows]
 
     def append_tool_edge(self, edge: ToolAccessEdge) -> None:
+        root_id = edge.root_run_id or edge.run_id
+        normalized = edge if edge.root_run_id else edge.model_copy(update={"root_run_id": root_id})
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO tool_edges
-                (edge_id, run_id, step_idx, role, tool_name, access_kind, target_path, evidence_level, timestamp, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (edge_id, run_id, root_run_id, branch_id, step_idx, role, tool_name, access_kind,
+                 target_path, evidence_level, succeeded, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    edge.edge_id,
-                    edge.run_id,
-                    edge.step_idx,
-                    edge.role,
-                    edge.tool_name,
-                    edge.access_kind,
-                    edge.target_path,
-                    edge.evidence_level,
-                    edge.timestamp,
-                    edge.model_dump_json(),
+                    normalized.edge_id,
+                    normalized.run_id,
+                    normalized.root_run_id,
+                    normalized.branch_id,
+                    normalized.step_idx,
+                    normalized.role,
+                    normalized.tool_name,
+                    normalized.access_kind,
+                    normalized.target_path,
+                    normalized.evidence_level,
+                    int(normalized.succeeded),
+                    normalized.timestamp,
+                    normalized.model_dump_json(),
                 ),
             )
 
-    def list_tool_edges(self, run_id: str) -> list[ToolAccessEdge]:
+    def list_tool_edges(self, run_id: str, *, branch_id: str | None = None) -> list[ToolAccessEdge]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT payload_json FROM tool_edges WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
-                (run_id,),
-            ).fetchall()
+            if branch_id is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM tool_edges WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM tool_edges WHERE run_id = ? AND branch_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                    (run_id, branch_id),
+                ).fetchall()
             return [ToolAccessEdge.model_validate_json(r["payload_json"]) for r in rows]
 
     # --- Reproducible JSONL Export ---
@@ -455,7 +527,6 @@ class SQLiteStore:
         count = 0
         with self._connect() as conn, out.open("w", encoding="utf-8") as f:
             for row in conn.execute(f"SELECT payload_json FROM {table}"):
-                # Validate valid JSON per line
                 obj: dict[str, Any] = json.loads(row["payload_json"])
                 f.write(json.dumps(obj, ensure_ascii=False) + "\n")
                 count += 1

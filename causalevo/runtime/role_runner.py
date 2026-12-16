@@ -29,6 +29,7 @@ class MCPToolCallResult:
     artifact_handle: ArtifactHandle | None = None
     duration_seconds: float = 0.0
     error: str = ""
+    pytest_returncode: int | None = None
 
 
 class ToolProxyProtocol(Protocol):
@@ -42,7 +43,21 @@ class ToolProxyProtocol(Protocol):
         role: str,
         tool_name: str,
         arguments: dict[str, Any],
+        root_run_id: str | None = None,
+        branch_id: str = "main",
     ) -> MCPToolCallResult: ...
+
+    def authorize_artifact(
+        self, *, root_run_id: str, branch_id: str, role: str, sha256: str
+    ) -> None: ...
+
+    def get_authorized_artifacts_map(
+        self, *, root_run_id: str, branch_id: str
+    ) -> dict[str, list[str]]: ...
+
+    def load_authorized_artifacts_map(
+        self, *, root_run_id: str, branch_id: str, mapping: dict[str, list[str]]
+    ) -> None: ...
 
 
 @dataclass
@@ -77,10 +92,17 @@ class RoleExecutionOutcome:
     verdict: VerifyVerdict | None = None
     turns_executed: int = 0
     artifact_hashes: list[str] = field(default_factory=list)
+    observed_pytest_pass: bool = False
+    last_pytest_returncode: int | None = None
+    last_pytest_artifact_sha256: str | None = None
 
 
 class RoleRunner:
-    """Executes a single LLM role inside an isolated working window through RoleMCPProxy."""
+    """Executes a single LLM role inside an isolated working window through RoleMCPProxy.
+
+    Supports resuming mid-role from any historical Checkpoint (P0-1) and injecting a
+    substituted counterfactual decision at the first resumed turn (for W3 interventions).
+    """
 
     def __init__(
         self,
@@ -109,24 +131,41 @@ class RoleRunner:
         issue_prompt: str,
         policy: RolePolicy,
         start_step_idx: int,
+        root_run_id: str | None = None,
+        branch_id: str = "main",
+        attempt: int = 1,
+        max_patch_attempts: int = 2,
         max_turns: int = 8,
+        start_local_turn: int = 0,
+        initial_working_turns: list[WorkingTurn] | None = None,
+        initial_recalled_count: int = 0,
+        override_first_decision: RoleStepDecision | None = None,
         parent_checkpoint_id: str | None = None,
         finding: FindingPacket | None = None,
         patch_proposal: PatchProposal | None = None,
         previous_verdict: VerifyVerdict | None = None,
         phase: str = "baseline",
+        retry_increment_on_first_step: int = 0,
     ) -> RoleExecutionOutcome:
+        rr = root_run_id or run_id
         allowed_tools = self.mcp_proxy.list_allowed_tools(role)
-        working_turns: list[WorkingTurn] = []
-        seen_artifacts: list[str] = []
-        recalled_count = 0
+        working_turns: list[WorkingTurn] = list(initial_working_turns or [])
+        seen_artifacts: list[str] = [
+            t.artifact_handle.sha256 for t in working_turns if t.artifact_handle is not None
+        ]
+        recalled_count = initial_recalled_count
         last_ckpt_id = parent_checkpoint_id
         current_step = start_step_idx
+        decisions_made = 0
 
         final_finding: FindingPacket | None = None
         final_patch_summary = ""
         final_verdict: VerifyVerdict | None = None
         last_compiled: CompiledContext | None = None
+
+        observed_pytest_pass = False
+        last_pytest_rc: int | None = None
+        last_pytest_artifact_sha: str | None = None
 
         upstream_handoff: dict[str, Any] | None = None
         if role == "patcher" and finding is not None:
@@ -137,9 +176,12 @@ class RoleRunner:
                 "patch_diff": patch_proposal.patch_diff,
             }
 
-        for local_turn in range(max_turns):
-            current_step = start_step_idx + local_turn
+        for turn_offset, local_turn in enumerate(range(start_local_turn, max_turns)):
+            current_step = start_step_idx + turn_offset
             t0 = time.perf_counter()
+
+            # P0-7: Hard pre-execution budget check BEFORE invoking model or tool!
+            self.budget.precheck_before_step(run_id, root_run_id=rr)
 
             compiled = self.context_compiler.compile(
                 role=role,
@@ -153,22 +195,51 @@ class RoleRunner:
             )
             last_compiled = compiled
 
-            # Capture S_{t-1} STRICTLY BEFORE the role decides/acts at current_step!
+            # P0-1: Serialize full resumable FSM state into pre-action Checkpoint S_{t-1}
+            fsm_snapshot: dict[str, Any] = {
+                "stage": role,
+                "attempt": attempt,
+                "max_patch_attempts": max_patch_attempts,
+                "max_turns_per_role": max_turns,
+                "local_turn": local_turn,
+                "step_idx": current_step,
+                "issue_prompt": issue_prompt,
+                "recalled_count": recalled_count,
+                "working_turns": [wt.to_dict() for wt in working_turns],
+                "finding": finding.model_dump() if finding else None,
+                "patch_proposal": patch_proposal.model_dump() if patch_proposal else None,
+                "previous_verdict": previous_verdict.model_dump() if previous_verdict else None,
+            }
+            auth_map = self.mcp_proxy.get_authorized_artifacts_map(
+                root_run_id=rr, branch_id=branch_id
+            )
+
             ckpt = self.checkpoints.capture_pre_action(
                 repo_dir=self.repo_dir,
                 run_id=run_id,
+                root_run_id=rr,
+                branch_id=branch_id,
                 step_idx=current_step,
                 role=role,
                 parent_checkpoint_id=last_ckpt_id,
                 artifact_hashes=sorted(set([*seen_artifacts, *compiled.referenced_artifacts])),
+                authorized_artifacts_by_role=auth_map,
                 message_prefix=compiled.messages,
                 handoff_payload=upstream_handoff,
+                fsm_state=fsm_snapshot,
                 remaining_budget=self.budget.remaining_dict(run_id),
                 tool_config_snapshot={"allowed_tools": [t["name"] for t in allowed_tools]},
             )
             last_ckpt_id = ckpt.checkpoint_id
 
-            decision = policy.decide(compiled, local_turn)
+            if turn_offset == 0 and override_first_decision is not None:
+                decision = override_first_decision
+            else:
+                decision = policy.decide(compiled, local_turn)
+            decisions_made += 1
+
+            step_retry_inc = retry_increment_on_first_step if turn_offset == 0 else 0
+            step_id = f"st_{rr}_{branch_id}_{current_step}"
 
             if decision.done or not decision.tool_name:
                 final_finding = decision.finding
@@ -185,8 +256,10 @@ class RoleRunner:
 
                 self.store.save_step(
                     StepEvent(
-                        step_id=f"st_{run_id}_{current_step}",
+                        step_id=step_id,
                         run_id=run_id,
+                        root_run_id=rr,
+                        branch_id=branch_id,
                         step_idx=current_step,
                         role=role,
                         pre_checkpoint_id=ckpt.checkpoint_id,
@@ -197,6 +270,8 @@ class RoleRunner:
                 )
                 self.budget.record(
                     run_id=run_id,
+                    root_run_id=rr,
+                    branch_id=branch_id,
                     step_idx=current_step,
                     role=role,
                     phase=phase,  # type: ignore[arg-type]
@@ -206,11 +281,14 @@ class RoleRunner:
                     output_tokens=decision.output_tokens,
                     reported_cost_usd=decision.reported_cost_usd,
                     wall_clock_seconds=time.perf_counter() - t0,
+                    retry_count=step_retry_inc,
                 )
                 break
 
             res = self.mcp_proxy.call_tool(
                 run_id=run_id,
+                root_run_id=rr,
+                branch_id=branch_id,
                 step_idx=current_step,
                 role=role,
                 tool_name=decision.tool_name,
@@ -220,6 +298,15 @@ class RoleRunner:
                 recalled_count += 1
             if res.artifact_handle is not None:
                 seen_artifacts.append(res.artifact_handle.sha256)
+
+            test_secs = 0.0
+            if decision.tool_name == "run_pytest" and res.allowed and res.succeeded:
+                test_secs = res.duration_seconds
+                last_pytest_rc = res.pytest_returncode
+                if res.artifact_handle is not None:
+                    last_pytest_artifact_sha = res.artifact_handle.sha256
+                if res.pytest_returncode == 0:
+                    observed_pytest_pass = True
 
             working_turns.append(
                 WorkingTurn(
@@ -244,8 +331,10 @@ class RoleRunner:
 
             self.store.save_step(
                 StepEvent(
-                    step_id=f"st_{run_id}_{current_step}",
+                    step_id=step_id,
                     run_id=run_id,
+                    root_run_id=rr,
+                    branch_id=branch_id,
                     step_idx=current_step,
                     role=role,
                     pre_checkpoint_id=ckpt.checkpoint_id,
@@ -256,6 +345,7 @@ class RoleRunner:
                         "tool_args": decision.tool_args,
                         "allowed": res.allowed,
                         "succeeded": res.succeeded,
+                        "pytest_returncode": res.pytest_returncode,
                     },
                     observation_summary=res.compact_output[:500],
                     artifact_handle=res.artifact_handle,
@@ -264,6 +354,8 @@ class RoleRunner:
             )
             self.budget.record(
                 run_id=run_id,
+                root_run_id=rr,
+                branch_id=branch_id,
                 step_idx=current_step,
                 role=role,
                 phase=phase,  # type: ignore[arg-type]
@@ -273,10 +365,11 @@ class RoleRunner:
                 output_tokens=decision.output_tokens,
                 reported_cost_usd=decision.reported_cost_usd,
                 sandbox_seconds=res.duration_seconds,
+                test_seconds=test_secs,
                 wall_clock_seconds=time.perf_counter() - t0,
+                retry_count=step_retry_inc,
             )
 
-        # Final metrics compile snapshot to capture exact recalled/masked stats
         final_compiled = self.context_compiler.compile(
             role=role,
             issue_prompt=issue_prompt,
@@ -296,6 +389,9 @@ class RoleRunner:
             finding=final_finding,
             patch_summary=final_patch_summary,
             verdict=final_verdict,
-            turns_executed=len(working_turns) + 1,
+            turns_executed=decisions_made,
             artifact_hashes=sorted(set(seen_artifacts)),
+            observed_pytest_pass=observed_pytest_pass,
+            last_pytest_returncode=last_pytest_rc,
+            last_pytest_artifact_sha256=last_pytest_artifact_sha,
         )

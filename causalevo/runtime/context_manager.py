@@ -73,6 +73,33 @@ class WorkingTurn:
     artifact_handle: ArtifactHandle | None = None
     succeeded: bool = True
 
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "step_idx": self.step_idx,
+            "thought": self.thought,
+            "tool_name": self.tool_name,
+            "tool_args": self.tool_args,
+            "raw_observation": self.raw_observation,
+            "compact_observation": self.compact_observation,
+            "artifact_handle": self.artifact_handle.model_dump() if self.artifact_handle else None,
+            "succeeded": self.succeeded,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> "WorkingTurn":
+        raw_h = data.get("artifact_handle")
+        handle = ArtifactHandle.model_validate(raw_h) if raw_h else None
+        return cls(
+            step_idx=int(data["step_idx"]),
+            thought=str(data.get("thought", "")),
+            tool_name=str(data["tool_name"]),
+            tool_args=dict(data.get("tool_args", {})),
+            raw_observation=str(data.get("raw_observation", "")),
+            compact_observation=str(data.get("compact_observation", "")),
+            artifact_handle=handle,
+            succeeded=bool(data.get("succeeded", True)),
+        )
+
 
 @dataclass
 class CompiledContext:
@@ -82,16 +109,20 @@ class CompiledContext:
     referenced_artifacts: list[str] = field(default_factory=list)
 
 
-class RoleContextCompiler:
-    """Compiles prefix-cache-friendly, role-isolated contexts with Observation Masking.
+def _truncate_middle(text: str, max_len: int) -> str:
+    if len(text) <= max_len:
+        return text
+    marker = "\n...[TRUNCATED BY CONTEXT BUDGET]...\n"
+    if max_len <= len(marker) + 10:
+        return text[:max_len]
+    keep = max_len - len(marker)
+    head = keep // 2
+    tail = keep - head
+    return text[:head] + marker + text[-tail:]
 
-    Design invariants:
-    1. Pure-function projection from persisted state + role working history (never shared chat soup).
-    2. Prefix-cache layout: [System Prompt] -> [Static Issue & Structured Upstream Handoff] -> [Working History].
-    3. Verifier is PHYSICALLY prevented from seeing Patcher's thoughts/CoT or message history.
-    4. Observation Masking folds tool outputs older than `keep_recent_observations` into one-line
-       stubs preserving tool name, target, status, and content-addressed artifact handle.
-    """
+
+class RoleContextCompiler:
+    """Compiles prefix-cache-friendly, role-isolated contexts with Observation Masking & hard cap."""
 
     def __init__(self, policies: dict[str, RoleViewPolicy] | None = None) -> None:
         self.policies = {**DEFAULT_ROLE_POLICIES, **(policies or {})}
@@ -124,7 +155,7 @@ class RoleContextCompiler:
         messages.append({"role": "system", "content": system_content})
         raw_chars += len(system_content)
 
-        # 2. Task & strictly filtered upstream handoff (Role View Isolation!)
+        # 2. Task & strictly filtered upstream handoff (Role View Isolation)
         brief_sections: list[str] = [f"## Issue\n{issue_prompt}"]
 
         if role == "patcher":
@@ -133,7 +164,6 @@ class RoleContextCompiler:
                     f"## Explorer FindingPacket\n{finding.model_dump_json(indent=2)}"
                 )
             if previous_verdict is not None:
-                # Fresh retry window: pass ONLY structured failure diagnosis, never prior failed CoT loop!
                 brief_sections.append(
                     "## Previous Verifier Diagnosis (Fresh Retry Window)\n"
                     f"Decision: {previous_verdict.decision}\n"
@@ -147,7 +177,6 @@ class RoleContextCompiler:
 
         elif role == "verifier":
             # HARD ISOLATION: Verifier NEVER receives Patcher CoT, thought, or change_summary prose!
-            # Only deterministic modified_files + deterministic git diff!
             if patch_proposal is not None:
                 brief_sections.append(
                     "## Candidate Patch (Deterministic Git Diff Only — Patcher CoT Excluded)\n"
@@ -191,12 +220,28 @@ class RoleContextCompiler:
 
             messages.append({"role": "user", "content": obs_text})
 
-        # 4. Enforce hard character budget on older working messages if still over budget
+        # 4. Enforce hard character budget: drop older turns first, then truncate oversized blocks
         compiled_chars = sum(len(m["content"]) for m in messages)
         while compiled_chars > policy.max_context_chars and len(messages) > 4:
-            # Drop the oldest assistant+user working pair while keeping system + task brief + latest turn
             messages.pop(2)
             messages.pop(2)
+            compiled_chars = sum(len(m["content"]) for m in messages)
+
+        if compiled_chars > policy.max_context_chars:
+            # Truncate longest non-system message(s) so final compiled_chars NEVER breaches cap
+            overflow = compiled_chars - policy.max_context_chars
+            for idx in range(len(messages) - 1, 0, -1):
+                if overflow <= 0:
+                    break
+                msg_len = len(messages[idx]["content"])
+                min_keep = 128
+                reducible = max(0, msg_len - min_keep)
+                cut = min(reducible, overflow)
+                if cut > 0:
+                    messages[idx]["content"] = _truncate_middle(
+                        messages[idx]["content"], msg_len - cut
+                    )
+                    overflow -= cut
             compiled_chars = sum(len(m["content"]) for m in messages)
 
         compression_ratio = (

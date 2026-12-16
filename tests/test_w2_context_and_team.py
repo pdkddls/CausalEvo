@@ -116,6 +116,15 @@ class _PatcherScript:
     def decide(self, compiled: CompiledContext, local_turn: int) -> RoleStepDecision:
         if local_turn == 0:
             self.attempt_seen += 1
+            return RoleStepDecision(
+                thought=f"{PATCHER_SECRET_COT}: read target file before editing",
+                tool_name="read_file_lines",
+                tool_args={"path": "src/discount.py", "start_line": 1, "end_line": 10},
+                input_tokens=300,
+                output_tokens=30,
+                model_name="deepseek/deepseek-chat",
+            )
+        if local_turn == 1:
             if self.attempt_seen == 1:
                 # Attempt 1: intentionally apply a WRONG edit + embed secret CoT string
                 return RoleStepDecision(

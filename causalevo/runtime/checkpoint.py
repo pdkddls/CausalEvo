@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -16,9 +17,19 @@ from causalevo.core.schemas import Checkpoint, UntrackedFileRecord
 from causalevo.memory.store import SQLiteStore
 from causalevo.tracing.artifacts import ContentAddressedArtifactStore
 
+BRANCH_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,80}$")
+
 
 class CheckpointError(RuntimeError):
     """Raised when workspace snapshot capture or restore fails."""
+
+
+def _handle_remove_readonly(func: Any, path: str, exc: BaseException) -> None:
+    try:
+        os.chmod(path, stat.S_IWRITE)
+        func(path)
+    except OSError:
+        pass
 
 
 @dataclass
@@ -30,7 +41,7 @@ class RestoredBranch:
 
     def cleanup(self) -> None:
         if self.branch_dir.exists():
-            shutil.rmtree(self.branch_dir, ignore_errors=True)
+            shutil.rmtree(self.branch_dir, onexc=_handle_remove_readonly)
 
 
 def _run_git(
@@ -57,34 +68,41 @@ def _run_git(
 
 
 def compute_workspace_fingerprint(repo_dir: Path) -> dict[str, str]:
-    """Compute SHA-256 of every tracked + non-ignored untracked file currently on disk.
+    """Compute SHA-256 of every tracked + non-ignored untracked regular file on disk.
 
-    Explicitly excludes .git/ and files matched by .gitignore (non-recoverable boundary).
+    Uses lstat so symlinks are never silently followed outside the workspace.
     """
     proc = _run_git(
         ["ls-files", "--cached", "--others", "--exclude-standard", "-z"],
         cwd=repo_dir,
     )
     raw_items = [x for x in proc.stdout.split(b"\x00") if x]
-    # Deduplicate while preserving deterministic sorted order
     rel_paths = sorted({p.decode("utf-8", errors="surrogateescape") for p in raw_items})
     fingerprint: dict[str, str] = {}
     for rel in rel_paths:
         full = repo_dir / rel
-        if full.is_file():
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
             fingerprint[rel] = hashlib.sha256(full.read_bytes()).hexdigest()
     return fingerprint
 
 
 class CheckpointManager:
-    """Constrained Rebuildable Checkpoint engine.
+    """Constrained Rebuildable Checkpoint engine backed by a persistent bare Git vault.
 
-    Design invariants:
-    1. Snapshots state BEFORE action step_idx executes (S_{t-1}).
-    2. Uses an isolated temporary GIT_INDEX_FILE so the agent's real .git/index is NEVER mutated.
-    3. Captures BOTH working-tree state (tracked unstaged/staged edits & deletions) AND the real
-       staging index state, plus all non-ignored untracked files via ContentAddressedArtifactStore.
-    4. Restores into a fresh isolated branch directory (Branch A edits never affect Branch B).
+    Fixes applied from Codex P0/P1 code review:
+    - P0-2: Persists all pinned checkpoint refs into a dedicated bare `vault.git` so nested
+      forks succeed even AFTER the parent temporary branch directory is cleaned up, and
+      restored branches NEVER depend on host `alternates` paths (Docker-safe).
+    - P0-3: Strict branch_name regex validation, root containment check, and refuse overwrite
+      if branch directory already exists.
+    - P0-4: Uses `os.lstat` on untracked files to reject symlinks rather than following them.
+    - P1: Copies `.git/index` to an isolated temp `GIT_INDEX_FILE` BEFORE computing EITHER
+      `real_index_tree_oid` or `workspace_tree_oid`, so the agent's real `.git/index` is never
+      even read-modified; includes executable mode bit in `workspace_content_hash`.
     """
 
     def __init__(
@@ -93,13 +111,39 @@ class CheckpointManager:
         artifacts: ContentAddressedArtifactStore,
         branches_root: str | Path,
         *,
+        vault_dir: str | Path | None = None,
         image_digest: str = "local-python",
     ) -> None:
         self.store = store
         self.artifacts = artifacts
-        self.branches_root = Path(branches_root)
+        self.branches_root = Path(branches_root).resolve()
         self.branches_root.mkdir(parents=True, exist_ok=True)
+        self.vault_dir = (
+            Path(vault_dir).resolve()
+            if vault_dir is not None
+            else (self.branches_root.parent / "checkpoint_vault.git").resolve()
+        )
+        self._ensure_bare_vault()
         self.image_digest = image_digest
+
+    def _ensure_bare_vault(self) -> None:
+        if not (self.vault_dir / "HEAD").exists():
+            self.vault_dir.mkdir(parents=True, exist_ok=True)
+            _run_git(["init", "--bare"], cwd=self.vault_dir)
+
+    def _validate_branch_dir(self, branch_id: str) -> Path:
+        if not BRANCH_NAME_RE.match(branch_id) or ".." in branch_id:
+            raise CheckpointError(f"Invalid branch_id {branch_id!r}; must match {BRANCH_NAME_RE.pattern}")
+        branch_dir = (self.branches_root / branch_id).resolve()
+        try:
+            branch_dir.relative_to(self.branches_root)
+        except ValueError as exc:
+            raise CheckpointError(f"Branch path escapes branches_root: {branch_id!r}") from exc
+        if branch_dir.exists():
+            raise CheckpointError(
+                f"Branch directory already exists (refusing destructive overwrite): {branch_dir}"
+            )
+        return branch_dir
 
     def capture_pre_action(
         self,
@@ -108,10 +152,14 @@ class CheckpointManager:
         run_id: str,
         step_idx: int,
         role: str,
+        root_run_id: str | None = None,
+        branch_id: str = "main",
         parent_checkpoint_id: str | None = None,
         artifact_hashes: list[str] | None = None,
+        authorized_artifacts_by_role: dict[str, list[str]] | None = None,
         message_prefix: list[dict[str, Any]] | None = None,
         handoff_payload: dict[str, Any] | None = None,
+        fsm_state: dict[str, Any] | None = None,
         remaining_budget: dict[str, Any] | None = None,
         model_config_snapshot: dict[str, Any] | None = None,
         tool_config_snapshot: dict[str, Any] | None = None,
@@ -123,10 +171,7 @@ class CheckpointManager:
         ckpt_id = f"ckpt_{run_id}_s{step_idx}_{uuid.uuid4().hex[:8]}"
         base_commit = _run_git(["rev-parse", "HEAD"], cwd=repo).stdout.decode().strip()
 
-        # 1. Capture the agent's REAL staging index tree without modifying .git/index
-        real_index_tree_oid = _run_git(["write-tree"], cwd=repo).stdout.decode().strip()
-
-        # 2. Capture working-tree tracked edits & deletions via an ISOLATED temp GIT_INDEX_FILE
+        # Copy real .git/index FIRST into an isolated temp index so real .git/index is NEVER touched
         git_dir = Path(
             _run_git(["rev-parse", "--absolute-git-dir"], cwd=repo).stdout.decode().strip()
         )
@@ -136,7 +181,13 @@ class CheckpointManager:
             if real_index.exists():
                 shutil.copy2(real_index, tmp_index)
             iso_env = {"GIT_INDEX_FILE": str(tmp_index)}
-            # Update tracked modifications & deletions ONLY in the temp index
+            # 1. Exact staged index tree from copied temp index
+            real_index_tree_oid = (
+                _run_git(["write-tree"], cwd=repo, env_override=iso_env)
+                .stdout.decode()
+                .strip()
+            )
+            # 2. Working-tree tracked edits & deletions ONLY in temp index
             _run_git(["add", "-u"], cwd=repo, env_override=iso_env)
             workspace_tree_oid = (
                 _run_git(["write-tree"], cwd=repo, env_override=iso_env)
@@ -144,7 +195,7 @@ class CheckpointManager:
                 .strip()
             )
 
-        # 3. Pin workspace_tree_oid and real_index_tree_oid so git gc never drops them
+        # 3. Create pinned commit(s) and push into persistent bare vault.git (survives parent cleanup!)
         pinned_ref = f"refs/causalevo/ckpts/{ckpt_id}"
         git_ident_env = {
             "GIT_AUTHOR_NAME": "CausalEvo",
@@ -170,7 +221,7 @@ class CheckpointManager:
         )
         _run_git(["update-ref", pinned_ref, pin_commit], cwd=repo)
 
-        # Also pin real_index_tree_oid if it differs from workspace_tree_oid
+        push_specs = [f"{pinned_ref}:{pinned_ref}"]
         if real_index_tree_oid != workspace_tree_oid:
             idx_commit = (
                 _run_git(
@@ -189,8 +240,12 @@ class CheckpointManager:
                 .strip()
             )
             _run_git(["update-ref", f"{pinned_ref}_idx", idx_commit], cwd=repo)
+            push_specs.append(f"{pinned_ref}_idx:{pinned_ref}_idx")
 
-        # 4. Capture all non-ignored untracked files into the content-addressed store
+        # Push full object closure into persistent bare vault so future forks never depend on repo_dir!
+        _run_git(["push", "--no-verify", str(self.vault_dir), *push_specs], cwd=repo)
+
+        # 4. Capture all non-ignored untracked regular files (reject symlinks via lstat!)
         untracked_proc = _run_git(
             ["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo
         )
@@ -202,7 +257,15 @@ class CheckpointManager:
         untracked_manifest: list[UntrackedFileRecord] = []
         for rel in untracked_paths:
             full = repo / rel
-            if not full.is_file():
+            try:
+                st = os.lstat(full)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISLNK(st.st_mode):
+                raise CheckpointError(
+                    f"Untracked symlink refused by checkpoint security boundary: {rel!r}"
+                )
+            if not stat.S_ISREG(st.st_mode):
                 continue
             raw_bytes = full.read_bytes()
             handle = self.artifacts.put_bytes(
@@ -210,7 +273,6 @@ class CheckpointManager:
                 media_type="application/octet-stream",
                 metadata={"kind": "untracked_snapshot", "rel_path": rel, "ckpt_id": ckpt_id},
             )
-            st = full.stat()
             untracked_manifest.append(
                 UntrackedFileRecord(
                     rel_path=rel,
@@ -220,32 +282,39 @@ class CheckpointManager:
                 )
             )
 
-        # 5. Deterministic content hash over workspace tree + real index + untracked files
+        # 5. Deterministic content hash including mode bit
         h = hashlib.sha256()
         h.update(workspace_tree_oid.encode())
         h.update(b"|")
         h.update(real_index_tree_oid.encode())
         for u in untracked_manifest:
-            h.update(f"|{u.rel_path}:{u.sha256}".encode())
+            h.update(f"|{u.rel_path}:{u.sha256}:{int(u.is_executable)}".encode())
         workspace_content_hash = h.hexdigest()
 
         ckpt = Checkpoint(
             checkpoint_id=ckpt_id,
             run_id=run_id,
+            root_run_id=root_run_id or run_id,
+            branch_id=branch_id,
             parent_checkpoint_id=parent_checkpoint_id,
             step_idx=step_idx,
             role=role,
             image_digest=self.image_digest,
             source_repo_path=str(repo),
+            vault_repo_path=str(self.vault_dir),
             base_commit=base_commit,
             workspace_tree_oid=workspace_tree_oid,
             real_index_tree_oid=real_index_tree_oid,
             pinned_ref=pinned_ref,
             untracked_manifest=untracked_manifest,
             artifact_hashes=sorted(set(artifact_hashes or [])),
+            authorized_artifacts_by_role={
+                k: sorted(set(v)) for k, v in (authorized_artifacts_by_role or {}).items()
+            },
             workspace_content_hash=workspace_content_hash,
             message_prefix=list(message_prefix or []),
             handoff_payload=handoff_payload,
+            fsm_state=dict(fsm_state or {}),
             remaining_budget=dict(remaining_budget or {}),
             model_config_snapshot=dict(model_config_snapshot or {}),
             tool_config_snapshot=dict(tool_config_snapshot or {}),
@@ -273,44 +342,49 @@ class CheckpointManager:
                     )
 
         branch_id = branch_name or f"br_{checkpoint_id}_{uuid.uuid4().hex[:6]}"
-        branch_dir = (self.branches_root / branch_id).resolve()
-        if branch_dir.exists():
-            shutil.rmtree(branch_dir)
+        branch_dir = self._validate_branch_dir(branch_id)
 
-        source_repo = Path(ckpt.source_repo_path)
-        if not source_repo.exists():
-            raise CheckpointError(f"Source repository missing: {source_repo}")
+        vault = Path(ckpt.vault_repo_path) if ckpt.vault_repo_path else self.vault_dir
+        if not (vault / "HEAD").exists():
+            raise CheckpointError(f"Persistent checkpoint vault missing: {vault}")
 
-        # Self-contained clone (NO --shared alternates host path!) so branch_dir is 100%
-        # mountable into Docker containers (/testbed) and safely supports nested forking.
-        _run_git(
-            ["clone", "--no-hardlinks", "--no-checkout", str(source_repo), str(branch_dir)],
-            cwd=self.branches_root,
-        )
+        # Create completely self-contained repo & fetch ONLY the checkpoint ref closure from bare vault.
+        # Works even if source_repo_path was deleted (nested fork after cleanup) and creates ZERO alternates!
+        branch_dir.mkdir(parents=True, exist_ok=False)
+        try:
+            _run_git(["init"], cwd=branch_dir)
+            refspecs = [f"{ckpt.pinned_ref}:{ckpt.pinned_ref}"]
+            if ckpt.real_index_tree_oid != ckpt.workspace_tree_oid:
+                refspecs.append(f"{ckpt.pinned_ref}_idx:{ckpt.pinned_ref}_idx")
+            _run_git(["fetch", "--no-tags", str(vault), *refspecs], cwd=branch_dir)
 
-        # Fetch the pinned checkpoint commit(s) explicitly so workspace_tree_oid & real_index_tree_oid
-        # exist inside branch_dir's own self-contained .git/objects store.
-        refspecs = [f"{ckpt.pinned_ref}:{ckpt.pinned_ref}"]
-        if ckpt.real_index_tree_oid != ckpt.workspace_tree_oid:
-            refspecs.append(f"{ckpt.pinned_ref}_idx:{ckpt.pinned_ref}_idx")
-        _run_git(["fetch", str(source_repo), *refspecs], cwd=branch_dir)
+            # Verify object closure explicitly
+            _run_git(["cat-file", "-e", f"{ckpt.workspace_tree_oid}^{{tree}}"], cwd=branch_dir)
+            _run_git(["cat-file", "-e", f"{ckpt.real_index_tree_oid}^{{tree}}"], cwd=branch_dir)
 
-        # Detach HEAD at base_commit
-        _run_git(["checkout", "--detach", ckpt.base_commit], cwd=branch_dir)
+            # Detach HEAD at base_commit, materialize working tree, then restore exact staging index
+            _run_git(["checkout", "--detach", ckpt.base_commit], cwd=branch_dir)
+            _run_git(["read-tree", "--reset", "-u", ckpt.workspace_tree_oid], cwd=branch_dir)
+            _run_git(["read-tree", ckpt.real_index_tree_oid], cwd=branch_dir)
 
-        # Materialize the exact working tree (tracked staged/unstaged edits & deletions)
-        _run_git(["read-tree", "--reset", "-u", ckpt.workspace_tree_oid], cwd=branch_dir)
+            # Materialize non-ignored untracked files
+            for rec in ckpt.untracked_manifest:
+                dst = (branch_dir / rec.rel_path).resolve()
+                try:
+                    dst.relative_to(branch_dir)
+                except ValueError as exc:
+                    raise CheckpointError(f"Untracked restore path escapes branch: {rec.rel_path!r}") from exc
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                dst.write_bytes(self.artifacts.get_bytes(rec.sha256))
+                if rec.is_executable and os.name != "nt":
+                    dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
 
-        # Restore the exact real staging index WITHOUT touching the working tree
-        _run_git(["read-tree", ckpt.real_index_tree_oid], cwd=branch_dir)
-
-        # Materialize every non-ignored untracked file from the content-addressed store
-        for rec in ckpt.untracked_manifest:
-            dst = branch_dir / rec.rel_path
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(self.artifacts.get_bytes(rec.sha256))
-            if rec.is_executable and os.name != "nt":
-                dst.chmod(dst.stat().st_mode | stat.S_IXUSR)
+            # Verify no host alternates leaked
+            if (branch_dir / ".git" / "objects" / "info" / "alternates").exists():
+                raise CheckpointError("Unexpected git alternates file found in restored branch")
+        except Exception:
+            shutil.rmtree(branch_dir, ignore_errors=True)
+            raise
 
         restore_ms = round((time.perf_counter() - t0) * 1000.0, 2)
         return RestoredBranch(

@@ -89,10 +89,19 @@ def test_role_mcp_proxy_rbac_no_shell_bypass_and_audit_edges(tmp_path: Path) -> 
     for denied in (d1, d2, d3, d4, d5):
         assert not denied.allowed and not denied.succeeded
 
-    # 4. Patcher legal edit after prior read -> emits write_after_read edge
-    edit = proxy.call_tool(
+    # 4. Patcher reads then legally edits -> emits role-scoped write_after_read edge
+    pat_read = proxy.call_tool(
         run_id="r_mcp",
         step_idx=6,
+        role="patcher",
+        tool_name="read_file_lines",
+        arguments={"path": "src/math_ops.py", "start_line": 1, "end_line": 10},
+    )
+    assert pat_read.allowed and pat_read.succeeded
+
+    edit = proxy.call_tool(
+        run_id="r_mcp",
+        step_idx=7,
         role="patcher",
         tool_name="apply_file_edit",
         arguments={"path": "src/math_ops.py", "old_text": "return helper(a) - b", "new_text": "return helper(a) + b"},
@@ -101,21 +110,21 @@ def test_role_mcp_proxy_rbac_no_shell_bypass_and_audit_edges(tmp_path: Path) -> 
 
     # 5. Verifier runs real pytest over MCP -> passes!
     tst = proxy.call_tool(
-        run_id="r_mcp", step_idx=7, role="verifier", tool_name="run_pytest",
+        run_id="r_mcp", step_idx=8, role="verifier", tool_name="run_pytest",
         arguments={"target": "tests/test_math_ops.py", "extra_args": "-q"},
     )
     assert tst.allowed and tst.succeeded and "returncode=0" in tst.raw_output
 
-    # 6. Large output automatically offloads -> on-demand artifact recall works
+    # 6. Large output automatically offloads -> on-demand artifact recall works for owning role
     big = proxy.call_tool(
-        run_id="r_mcp", step_idx=8, role="explorer", tool_name="read_file_lines",
+        run_id="r_mcp", step_idx=9, role="explorer", tool_name="read_file_lines",
         arguments={"path": "src/huge.txt", "start_line": 1, "end_line": 400},
     )
     assert big.allowed and big.succeeded and big.artifact_handle is not None
     assert len(big.compact_output) < len(big.raw_output)
 
     recalled = proxy.call_tool(
-        run_id="r_mcp", step_idx=9, role="explorer", tool_name="read_artifact",
+        run_id="r_mcp", step_idx=10, role="explorer", tool_name="read_artifact",
         arguments={"sha256": big.artifact_handle.sha256, "start_line": 200, "end_line": 202},
     )
     assert recalled.allowed and recalled.succeeded
@@ -123,7 +132,7 @@ def test_role_mcp_proxy_rbac_no_shell_bypass_and_audit_edges(tmp_path: Path) -> 
 
     # 7. Verify SQLite audit log & tiered ToolAccessEdges
     audits = store.list_mcp_audits("r_mcp")
-    assert len(audits) == 10
+    assert len(audits) == 11
     assert sum(1 for a in audits if not a.allowed) == 5
 
     edges = store.list_tool_edges("r_mcp")
