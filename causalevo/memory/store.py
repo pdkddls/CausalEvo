@@ -1,0 +1,371 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+import json
+import sqlite3
+from pathlib import Path
+from typing import Any, Iterator
+
+from causalevo.core.schemas import (
+    BudgetEntry,
+    Checkpoint,
+    PolicySnapshot,
+    RecoveryRecord,
+    RunRecord,
+    StepEvent,
+)
+
+SCHEMA_SQL = """
+PRAGMA journal_mode=WAL;
+PRAGMA foreign_keys=ON;
+
+CREATE TABLE IF NOT EXISTS runs (
+    run_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    split TEXT NOT NULL,
+    mode TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    model_name TEXT NOT NULL,
+    status TEXT NOT NULL,
+    resolved INTEGER,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    payload_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS checkpoints (
+    checkpoint_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    parent_checkpoint_id TEXT,
+    step_idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    workspace_tree_oid TEXT NOT NULL,
+    workspace_content_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_checkpoints_run_step ON checkpoints(run_id, step_idx);
+
+CREATE TABLE IF NOT EXISTS steps (
+    step_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    pre_checkpoint_id TEXT,
+    action_type TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_steps_run_step ON steps(run_id, step_idx);
+
+CREATE TABLE IF NOT EXISTS budget_ledger (
+    entry_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    input_tokens INTEGER NOT NULL,
+    cached_input_tokens INTEGER NOT NULL,
+    output_tokens INTEGER NOT NULL,
+    model_cost_usd REAL NOT NULL,
+    sandbox_seconds REAL NOT NULL,
+    test_seconds REAL NOT NULL,
+    wall_clock_seconds REAL NOT NULL,
+    retry_count INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_budget_run ON budget_ledger(run_id);
+
+CREATE TABLE IF NOT EXISTS recovery_records (
+    record_id TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    run_id TEXT NOT NULL,
+    checkpoint_id TEXT NOT NULL,
+    role TEXT NOT NULL,
+    step_idx INTEGER NOT NULL,
+    label TEXT NOT NULL,
+    policy_version TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_recovery_repo ON recovery_records(repo);
+
+CREATE TABLE IF NOT EXISTS policy_snapshots (
+    policy_version TEXT PRIMARY KEY,
+    parent_version TEXT,
+    policy_type TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+"""
+
+
+class SQLiteStore:
+    """SQLite single source of truth for CausalEvo traces, checkpoints, budget, and policies."""
+
+    VALID_TABLES = {
+        "runs",
+        "checkpoints",
+        "steps",
+        "budget_ledger",
+        "recovery_records",
+        "policy_snapshots",
+    }
+
+    def __init__(self, db_path: str | Path) -> None:
+        self.db_path = Path(db_path)
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._init_db()
+
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
+        conn = sqlite3.connect(self.db_path, timeout=30.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def _init_db(self) -> None:
+        with self._connect() as conn:
+            conn.executescript(SCHEMA_SQL)
+
+    # --- Runs ---
+    def save_run(self, run: RunRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO runs
+                (run_id, task_id, repo, split, mode, policy_version, model_name, status, resolved, started_at, finished_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    run.run_id,
+                    run.task_id,
+                    run.repo,
+                    run.split,
+                    run.mode,
+                    run.policy_version,
+                    run.model_name,
+                    run.status,
+                    None if run.resolved is None else int(run.resolved),
+                    run.started_at,
+                    run.finished_at,
+                    run.model_dump_json(),
+                ),
+            )
+
+    def get_run(self, run_id: str) -> RunRecord | None:
+        with self._connect() as conn:
+            row = conn.execute("SELECT payload_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
+            return RunRecord.model_validate_json(row["payload_json"]) if row else None
+
+    # --- Checkpoints ---
+    def save_checkpoint(self, ckpt: Checkpoint) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO checkpoints
+                (checkpoint_id, run_id, parent_checkpoint_id, step_idx, role, workspace_tree_oid, workspace_content_hash, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    ckpt.checkpoint_id,
+                    ckpt.run_id,
+                    ckpt.parent_checkpoint_id,
+                    ckpt.step_idx,
+                    ckpt.role,
+                    ckpt.workspace_tree_oid,
+                    ckpt.workspace_content_hash,
+                    ckpt.created_at,
+                    ckpt.model_dump_json(),
+                ),
+            )
+
+    def get_checkpoint(self, checkpoint_id: str) -> Checkpoint | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM checkpoints WHERE checkpoint_id = ?", (checkpoint_id,)
+            ).fetchone()
+            return Checkpoint.model_validate_json(row["payload_json"]) if row else None
+
+    def list_checkpoints(self, run_id: str) -> list[Checkpoint]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM checkpoints WHERE run_id = ? ORDER BY step_idx ASC, created_at ASC",
+                (run_id,),
+            ).fetchall()
+            return [Checkpoint.model_validate_json(r["payload_json"]) for r in rows]
+
+    # --- Steps ---
+    def save_step(self, step: StepEvent) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO steps
+                (step_id, run_id, step_idx, role, pre_checkpoint_id, action_type, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    step.step_id,
+                    step.run_id,
+                    step.step_idx,
+                    step.role,
+                    step.pre_checkpoint_id,
+                    step.action_type,
+                    step.timestamp,
+                    step.model_dump_json(),
+                ),
+            )
+
+    def list_steps(self, run_id: str) -> list[StepEvent]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM steps WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                (run_id,),
+            ).fetchall()
+            return [StepEvent.model_validate_json(r["payload_json"]) for r in rows]
+
+    # --- Budget Ledger ---
+    def append_budget_entry(self, entry: BudgetEntry) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO budget_ledger
+                (entry_id, run_id, step_idx, role, phase, input_tokens, cached_input_tokens, output_tokens,
+                 model_cost_usd, sandbox_seconds, test_seconds, wall_clock_seconds, retry_count, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.entry_id,
+                    entry.run_id,
+                    entry.step_idx,
+                    entry.role,
+                    entry.phase,
+                    entry.input_tokens,
+                    entry.cached_input_tokens,
+                    entry.output_tokens,
+                    entry.model_cost_usd,
+                    entry.sandbox_seconds,
+                    entry.test_seconds,
+                    entry.wall_clock_seconds,
+                    entry.retry_count,
+                    entry.timestamp,
+                    entry.model_dump_json(),
+                ),
+            )
+
+    def list_budget_entries(self, run_id: str) -> list[BudgetEntry]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM budget_ledger WHERE run_id = ? ORDER BY timestamp ASC",
+                (run_id,),
+            ).fetchall()
+            return [BudgetEntry.model_validate_json(r["payload_json"]) for r in rows]
+
+    # --- Recovery Records ---
+    def save_recovery_record(self, rec: RecoveryRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO recovery_records
+                (record_id, task_id, repo, run_id, checkpoint_id, role, step_idx, label, policy_version, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    rec.record_id,
+                    rec.task_id,
+                    rec.repo,
+                    rec.run_id,
+                    rec.checkpoint_id,
+                    rec.role,
+                    rec.step_idx,
+                    rec.label,
+                    rec.policy_version,
+                    rec.created_at,
+                    rec.model_dump_json(),
+                ),
+            )
+
+    def list_recovery_records(self, repo: str | None = None) -> list[RecoveryRecord]:
+        with self._connect() as conn:
+            if repo is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM recovery_records ORDER BY created_at ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM recovery_records WHERE repo = ? ORDER BY created_at ASC",
+                    (repo,),
+                ).fetchall()
+            return [RecoveryRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    # --- Policy Snapshots & Rollback ---
+    def save_policy_snapshot(self, policy: PolicySnapshot, *, activate: bool = False) -> None:
+        with self._connect() as conn:
+            if activate:
+                conn.execute("UPDATE policy_snapshots SET is_active = 0")
+                policy = policy.model_copy(update={"is_active": True})
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO policy_snapshots
+                (policy_version, parent_version, policy_type, is_active, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    policy.policy_version,
+                    policy.parent_version,
+                    policy.policy_type,
+                    int(policy.is_active),
+                    policy.created_at,
+                    policy.model_dump_json(),
+                ),
+            )
+
+    def activate_policy(self, policy_version: str) -> PolicySnapshot:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM policy_snapshots WHERE policy_version = ?",
+                (policy_version,),
+            ).fetchone()
+            if not row:
+                raise KeyError(f"Policy snapshot not found: {policy_version}")
+            conn.execute("UPDATE policy_snapshots SET is_active = 0")
+            policy = PolicySnapshot.model_validate_json(row["payload_json"]).model_copy(
+                update={"is_active": True}
+            )
+            conn.execute(
+                "UPDATE policy_snapshots SET is_active = 1, payload_json = ? WHERE policy_version = ?",
+                (policy.model_dump_json(), policy_version),
+            )
+            return policy
+
+    def get_active_policy(self) -> PolicySnapshot | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM policy_snapshots WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            return PolicySnapshot.model_validate_json(row["payload_json"]) if row else None
+
+    # --- Reproducible JSONL Export ---
+    def export_table_jsonl(self, table: str, out_path: str | Path) -> int:
+        if table not in self.VALID_TABLES:
+            raise ValueError(f"Unsupported table: {table}. Must be one of {sorted(self.VALID_TABLES)}")
+        out = Path(out_path)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        count = 0
+        with self._connect() as conn, out.open("w", encoding="utf-8") as f:
+            for row in conn.execute(f"SELECT payload_json FROM {table}"):
+                # Validate valid JSON per line
+                obj: dict[str, Any] = json.loads(row["payload_json"])
+                f.write(json.dumps(obj, ensure_ascii=False) + "\n")
+                count += 1
+        return count

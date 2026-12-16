@@ -1,0 +1,180 @@
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds")
+
+
+DEFAULT_NON_RECOVERABLE_BOUNDARIES: list[str] = [
+    "Files matched by .gitignore (e.g., __pycache__, .pytest_cache, local build caches)",
+    "OS/system-level mutations outside workspace (pip install, apt-get, /tmp, /etc, daemons)",
+    "External network side effects (mitigated via network-disabled containers in eval)",
+]
+
+
+class ArtifactHandle(BaseModel):
+    sha256: str
+    uri: str
+    size_bytes: int
+    line_count: int = 0
+    preview_head: str = ""
+    preview_tail: str = ""
+    media_type: str = "text/plain"
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class UntrackedFileRecord(BaseModel):
+    rel_path: str
+    sha256: str
+    size_bytes: int
+    is_executable: bool = False
+
+
+class BudgetLimits(BaseModel):
+    max_tokens: int = 120_000
+    max_cost_usd: float = 1.00
+    max_wall_clock_seconds: float = 900.0
+    max_steps: int = 60
+
+
+class BudgetEntry(BaseModel):
+    entry_id: str
+    run_id: str
+    step_idx: int
+    role: str
+    phase: Literal["baseline", "intervention", "control", "ranking", "eval"] = "baseline"
+    model_name: str = ""
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    model_cost_usd: float = 0.0
+    cost_source: Literal["api_reported", "estimated", "zero_llm"] = "estimated"
+    sandbox_seconds: float = 0.0
+    test_seconds: float = 0.0
+    wall_clock_seconds: float = 0.0
+    retry_count: int = 0
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class BudgetSummary(BaseModel):
+    run_id: str
+    input_tokens: int = 0
+    cached_input_tokens: int = 0
+    output_tokens: int = 0
+    total_tokens: int = 0
+    model_cost_usd: float = 0.0
+    sandbox_seconds: float = 0.0
+    test_seconds: float = 0.0
+    wall_clock_seconds: float = 0.0
+    retry_count: int = 0
+    step_count: int = 0
+    remaining_tokens: int = 0
+    remaining_cost_usd: float = 0.0
+    is_exhausted: bool = False
+
+
+class Checkpoint(BaseModel):
+    """Immutable pre-action state snapshot S_{t-1} captured BEFORE step_idx executes."""
+
+    checkpoint_id: str
+    run_id: str
+    parent_checkpoint_id: str | None = None
+    step_idx: int
+    role: str
+    created_at: str = Field(default_factory=utc_now_iso)
+    image_digest: str
+    source_repo_path: str
+    base_commit: str
+    workspace_tree_oid: str
+    real_index_tree_oid: str
+    pinned_ref: str
+    untracked_manifest: list[UntrackedFileRecord] = Field(default_factory=list)
+    artifact_hashes: list[str] = Field(default_factory=list)
+    workspace_content_hash: str
+    message_prefix: list[dict[str, Any]] = Field(default_factory=list)
+    handoff_payload: dict[str, Any] | None = None
+    remaining_budget: dict[str, Any] = Field(default_factory=dict)
+    model_config_snapshot: dict[str, Any] = Field(default_factory=dict)
+    tool_config_snapshot: dict[str, Any] = Field(default_factory=dict)
+    non_recoverable_boundaries: list[str] = Field(
+        default_factory=lambda: list(DEFAULT_NON_RECOVERABLE_BOUNDARIES)
+    )
+
+
+class RunRecord(BaseModel):
+    run_id: str
+    task_id: str
+    repo: str
+    split: Literal["train", "val", "test", "smoke"] = "smoke"
+    mode: str = "B0_single"
+    policy_version: str = "heuristic_v0"
+    model_name: str = ""
+    status: Literal["running", "passed", "failed", "budget_exhausted", "error"] = "running"
+    resolved: bool | None = None
+    started_at: str = Field(default_factory=utc_now_iso)
+    finished_at: str | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+
+
+class StepEvent(BaseModel):
+    step_id: str
+    run_id: str
+    step_idx: int
+    role: str
+    pre_checkpoint_id: str | None = None
+    action_type: str
+    action_payload: dict[str, Any] = Field(default_factory=dict)
+    observation_summary: str = ""
+    artifact_handle: ArtifactHandle | None = None
+    handoff_out: dict[str, Any] | None = None
+    symptom_tags: list[str] = Field(default_factory=list)
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class RecoveryRecord(BaseModel):
+    """Structured cross-task recovery experience calibrated with Control replay."""
+
+    record_id: str
+    task_id: str
+    repo: str
+    run_id: str
+    checkpoint_id: str
+    role: str
+    step_idx: int
+    state_hash: str
+    symptom_tags: list[str] = Field(default_factory=list)
+    graph_features: dict[str, float] = Field(default_factory=dict)
+    candidate_set: list[str] = Field(default_factory=list)
+    selection_propensity: float = 1.0
+    is_exploration: bool = False
+    original_action: dict[str, Any] = Field(default_factory=dict)
+    alternative_action: dict[str, Any] = Field(default_factory=dict)
+    intervention_type: str = ""
+    control_pass_rate: float | None = None
+    treatment_pass_rate: float | None = None
+    estimated_lift: float | None = None
+    cost_usd: float = 0.0
+    cost_normalized_utility: float | None = None
+    label: Literal["Suspected", "Recovered", "PositiveEffect", "Inconclusive"] = "Suspected"
+    policy_version: str = "heuristic_v0"
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class PolicySnapshot(BaseModel):
+    policy_version: str
+    parent_version: str | None = None
+    policy_type: Literal["heuristic", "regularized_linear"] = "heuristic"
+    feature_names: list[str] = Field(default_factory=list)
+    weights: list[float] = Field(default_factory=list)
+    intercept: float = 0.0
+    l2_alpha: float = 1.0
+    train_record_ids: list[str] = Field(default_factory=list)
+    train_repos: list[str] = Field(default_factory=list)
+    metrics: dict[str, Any] = Field(default_factory=dict)
+    is_active: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)
