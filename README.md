@@ -1,29 +1,168 @@
 # CausalEvo
 
-Execution-Dependency-Driven Failure Recovery and Feedback-Based Policy Self-Evolution for Multi-Agent Software Engineering.
+**Execution-Dependency-Driven Counterfactual Failure Recovery & Feedback-Based Policy Evolution for Multi-Agent Software Engineering**
 
-## W1 Scope (Current Milestone)
-- Constrained Rebuildable Checkpoint engine (`causalevo/runtime/checkpoint.py`):
-  - Captures state **before** decision $t$ ($S_{t-1}$)
-  - Uses an isolated temporary `GIT_INDEX_FILE` so the agent's real `.git/index` is never mutated
-  - Tracks unstaged modifications, staged modifications, deletions, untracked files (stored in content-addressed store), and explicitly declares non-recoverable boundaries (`.gitignore` files, OS packages, external `/tmp` state)
-- Content-addressed immutable artifact store (`causalevo/tracing/artifacts.py`)
-- SQLite single source of truth + JSONL exporter (`causalevo/memory/store.py`)
-- Per-task unified budget ledger & hard budget caps (`causalevo/evaluation/budget.py`)
-- Zero-LLM `Snapshot Conformance Test` (`causalevo/evaluation/conformance_test.py` & `tests/test_snapshot_conformance.py`)
-- `mini-swe-agent` adapter (`causalevo/runtime/miniswe_adapter.py`)
+CausalEvo is a reproducible, end-to-end engineering framework studying a concrete, falsifiable systems question:
 
-## Quick Start
+> *Under a fixed incremental inference budget $B$, can tiered execution-dependency graph features and same-checkpoint paired replay feedback learn a cross-repository recovery-point selection policy that outperforms last-step retry, random rollback, flat-log LLM judges, and hand-crafted graph heuristics?*
+
+Built without heavy orchestration wrappers, CausalEvo pairs a deterministic 3-role SWE state machine (`Explorer`, `Patcher`, `Verifier` + Python `DeterministicController`) with real MCP v2 tool mediation, pre-action workspace snapshot vaults, tiered-evidence dependency graphs, exact without-replacement Top-$K$ propensity DP, multi-head IPS-weighted offline policy learning, immutable versioned snapshots with one-click rollback, and a zero-dependency interactive observability dashboard.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    Issue["Issue + Git Repo"] --> Ctrl["DeterministicController (Python FSM)"]
+    Ctrl --> Exp["Explorer (Read-Only MCP)"]
+    Exp -- "FindingPacket" --> Pat["Patcher (Edit MCP, Test-Protected)"]
+    Pat -- "Deterministic Git Diff Only" --> Ver["Verifier (Pytest MCP, CoT Isolated)"]
+    Exp & Pat & Ver <--> Proxy["RoleMCPProxy (MCP v2.3 RBAC + Audit + Offload)"]
+    Proxy --> DB[("SQLite Store + Content-Addressed Artifacts")]
+    Ctrl -- "Pre-Action S_{t-1}" --> Vault[("Bare Git Checkpoint Vault")]
+    DB --> Graph["ExecutionDependencyGraph v2 (BFS + Reverse Topo DP)"]
+    Graph --> Ranker["CandidateRanker (R1..R5) + Exact Top-K Propensity DP"]
+    Vault & Ranker --> CF["CounterfactualRecoveryRunner (Paired Control vs Treatment)"]
+    CF -- "split=train, offline_collection" --> DB
+    DB --> Evolver["PolicyEvolver (Multi-Head IPS L2 Logistic + Centered Ridge)"]
+    Evolver -- "Non-Degradation Gate + Immutable Version" --> Snap[("PolicySnapshot Registry + Rollback")]
+    Snap --> Ranker
+    DB & Snap --> Dash["Interactive Dashboard (127.0.0.1:8765)"]
+```
+
+---
+
+## Core Engineering & Research Contributions
+
+1. **Pre-Action Workspace Snapshot Vault & Resumable FSM (`causalevo/runtime/`)**
+   - Captures pre-action checkpoints $S_{t-1}$ (working tree + real git index + untracked files + full serialized FSM state + remaining budget + per-role artifact authorizations) into a persistent bare `checkpoint_vault.git` with zero host `alternates` paths and nested-fork closure verification (`10/10` conformance invariants; measured local Windows restore latency `P50=595ms, P95=635ms`).
+2. **Real MCP v2.3 RBAC Proxy & Context Isolation (`causalevo/mcp_proxy/`, `causalevo/runtime/context_manager.py`)**
+   - Standard `mcp.server.mcpserver.MCPServer` + `mcp.Client` with 8 non-shell tools (including Python AST `get_symbol_outline` and line-sliced `read_artifact`).
+   - Enforces per-role tool allowlists, case-insensitive test-file write protection (blocking symlinks and test configs), explicit cross-role artifact authorization, and hard Verifier `run_pytest` proof (`UNVERIFIED_PASS_CLAIM` override).
+   - `RoleContextCompiler` physically excludes Patcher chain-of-thought from Verifier windows, applies observation masking + artifact offloading, and preserves prompt-prefix cache stability.
+3. **Tiered-Evidence Execution Dependency Graph v2 (`causalevo/attribution/dependency_graph.py`)**
+   - Constructs a strict forward-time DAG purely from online-visible execution traces (zero hidden-test leakage), stitching full ancestor prefixes across forked branches.
+   - Separates exact shortest hop distance (multi-source reverse BFS) from exact max-product evidence path (reverse topological DP, immune to edge-order bias), calibrates `write_to_test` evidence against actual test references, isolates failed/denied accesses from effective reads, and extracts 9 repo-agnostic candidate features.
+4. **Control-Calibrated Counterfactual Recovery & Exact Propensity DP (`causalevo/attribution/ranker.py`, `interventions.py`, `evaluation/baselines.py`)**
+   - Strictly separates **online budget-constrained recovery** (`recover_under_budget`, zero Control branches, zero training-table contamination, hard USD + token caps propagated into every forked branch and `LLMJudgeRanker`, immediate early stopping strictly on public Verifier pass) from **offline counterfactual data collection** (`collect_counterfactual_data`, paired Control vs Treatment with randomized arm order and honest labels `PositiveEffect / NegativeEffect / Recovered / Inconclusive`).
+   - Computes exact $O(K\cdot N)$ marginal Top-$K$ inclusion probabilities $\pi_i$ under sequential without-replacement $\varepsilon$-greedy exploration (`epsilon_inclusion_probabilities`, verified against full-path enumeration).
+5. **Multi-Head IPS Offline Policy Evolution & Immutable Rollback (`causalevo/attribution/policy_evolver.py`)**
+   - Avoids high-variance `lift / cost` ratio regression by independently fitting:
+     - Treatment recovery probability $\hat{p}_T(x) = \sigma(w_T^\top x + b_T)$ (damped Newton/IRLS L2 logistic with standardization, Armijo line search, and constant-label safety),
+     - Control baseline $\hat{p}_C(x) = \sigma(w_C^\top x + b_C)$ (independent Control-subset weights),
+     - Expected incremental cost $\hat{c}_T(x) = \max(0, w_{\text{cost}}^\top x + b_{\text{cost}})$ (exact weighted-centered L2 ridge with zero intercept shrinkage).
+   - Uses clipped self-normalized IPS with strict within-`(repo, task_id)` cluster normalization (1:1 equal task weight), hard `train/dev/heldout` repository disjointness, frozen shared validation manifests, non-degradation promotion gates, SQL single-active uniqueness, immutable snapshot history, and one-click rollback strictly to historically published versions.
+
+---
+
+## Project Layout
+
+```text
+causalevo/
+├── core/schemas.py                # Pydantic contracts (Checkpoint, StepEvent, RecoveryRecord, PolicySnapshot)
+├── tracing/artifacts.py           # Content-addressed artifact offloading & line slicing
+├── memory/store.py                # SQLite single source of truth + immutable PolicySnapshot store
+├── mcp_proxy/
+│   ├── server.py                  # MCP v2.3 server (8 non-shell workspace/AST/pytest tools)
+│   └── role_proxy.py              # RBAC, symlink/test guards, audit log, artifact authorization
+├── runtime/
+│   ├── checkpoint.py              # Bare Git vault checkpoint capture/restore + nested forks
+│   ├── context_manager.py         # Role-isolated context compiler & observation masking
+│   ├── role_runner.py             # Pre-action snapshotting + hard pre-step budget checks
+│   ├── controller.py              # 3-role deterministic Python FSM + arbitrary checkpoint resume
+│   ├── llm_policy.py              # Zero-dep OpenAI-compatible RolePolicy & LLM Judge adapter
+│   └── miniswe_adapter.py         # mini-swe-agent v2 execution contract adapter
+├── attribution/
+│   ├── dependency_graph.py        # ExecutionDependencyGraph v2 (BFS + Reverse Topo DP + 9 features)
+│   ├── ranker.py                  # R1..R5 rankers + exact O(K*N) Top-K marginal propensity DP
+│   ├── interventions.py           # Paired Control vs Treatment counterfactual runner
+│   └── policy_evolver.py          # Multi-head IPS L2 solvers, validation gates & rollback
+├── evaluation/
+│   ├── budget.py                  # Unified USD/token/step/wall ledger with unknown-pricing guard
+│   ├── conformance_test.py        # 10-invariant zero-LLM snapshot conformance harness
+│   ├── fault_injection.py         # Controlled single-point Pass->Fail injection harness
+│   ├── baselines.py               # Online recover_under_budget (R0..R5) & offline collector
+│   ├── metrics.py                 # Recovery@B attempt curves, log-space McNemar, paired bootstrap CI
+│   ├── task_suite.py              # 10-task 3-split repo-isolated SWE suite (external hidden tests)
+│   └── benchmark_runner.py        # Stage 1 (train) -> Stage 2 (dev Pareto/gate) -> Stage 3 (heldout)
+└── dashboard/
+    ├── data_loader.py             # SQLite & benchmark report query layer
+    ├── server.py                  # Local-only ThreadingHTTPServer REST API
+    └── static/index.html          # Interactive DAG, Recovery@B SVG, Records & Rollback UI
+scripts/
+├── run_benchmark.py               # CLI for simulated benchmark, live benchmark, or --live-smoke
+└── run_dashboard.py               # CLI to launch interactive dashboard on http://127.0.0.1:8765
+tests/                             # 31 automated tests (W1-W6 + 2 rounds of Codex hardening gates)
+```
+
+---
+
+## Quickstart
+
+### 1. Environment Setup (Python 3.11+)
 
 ```powershell
 python -m venv .venv
-.\.venv\Scripts\python -m pip install -e ".[dev]"
-.\.venv\Scripts\pytest
-.\.venv\Scripts\python -m causalevo.evaluation.conformance_test --iterations 5
+.\.venv\Scripts\pip.exe install -e ".[dev]"
 ```
 
-## Known Non-Recoverable State Boundaries (Explicitly Declared)
-Our Constrained Rebuildable Checkpoint guarantees faithful workspace & artifact restoration **within the repository worktree and content-addressed artifact store**, under a fixed container image / Python environment. It does **NOT** snapshot or restore:
-1. Files matched by `.gitignore` (e.g. `.pytest_cache`, `__pycache__`, ignored local secrets/build artifacts) unless explicitly promoted to artifacts;
-2. System-level mutations outside the workspace (e.g. `pip install`, `apt-get`, edits under `/tmp` or `/etc`, background daemon state);
-3. External network side effects (mitigated by disabling network access inside Docker evaluation sandboxes).
+### 2. Run Automated Verification Suite (31 Tests)
+
+```powershell
+.\.venv\Scripts\pytest -v
+```
+
+### 3. Run the 10-Task Cross-Repo Benchmark (Zero-API Deterministic Simulation)
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_benchmark.py `
+  --mode simulated `
+  --output-dir .causalevo_data/w5_demo `
+  --lambdas 0.0,2.0,10.0 `
+  --experiment-id causalevo_10task_demo
+```
+
+**Measured 10-Task Simulated Cross-Repo Demo Output** (`train=['org/billing_core', 'org/text_pipeline']` -> `dev=['org/sched_core']` -> unseen `heldout=['org/cache_kv', 'org/graph_ops']`, `top_k=1`, external hidden pytest):
+
+| Method | Selected Recovery | Oracle Recovery | Mean Extra Cost (USD) | Mean Extra Tokens |
+|---|---:|---:|---:|---:|
+| `R0_global_retry` | 0.00% | 0.00% | $0.000450 | 1137.5 |
+| `R1_last_step` | 0.00% | 0.00% | $0.000071 | 170.0 |
+| `R2_random` | 0.00% | 0.00% | $0.000216 | 548.8 |
+| `R3_llm_judge` | 25.00% | 25.00% | $0.000660 | 1748.8 |
+| `R4_dependency_graph_heuristic` | 0.00% | 0.00% | $0.000285 | 728.8 |
+| `R5_evolved_recovery_budget` | **75.00%** | **75.00%** | **$0.000392** | **975.0** |
+| `R5_ablation_control_lift` | 75.00% | 75.00% | $0.000392 | 975.0 |
+
+> **Honest Scope Disclosure**: The table above is generated under `--mode simulated` (multi-failure-mode deterministic policies validating the end-to-end pipeline, graph extraction, IPS evolution, Pareto gating, and cross-repo generalization mechanics; $n=4$ held-out tasks gives paired `R5 vs R4`: 3 wins / 0 losses, exact McNemar $p=0.2500$, bootstrap 95% CI `[+25%, +100%]`). Live LLM generalization requires running `--mode live` across larger real SWE task sets.
+
+### 4. Run Live LLM Pilot (DeepSeek / OpenAI / Qwen / OpenRouter)
+
+Copy `.env.example` to `.env`, set `CAUSALEVO_MODEL` and `DEEPSEEK_API_KEY` (or `OPENAI_API_KEY` + `OPENAI_BASE_URL`), then run:
+
+```powershell
+# Single-task live LLM smoke run
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --live-smoke --env-file .env --output-dir .causalevo_data/live_smoke
+
+# Full 3-split live LLM cross-repo benchmark
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --mode live --env-file .env --output-dir .causalevo_data/live_bench
+```
+
+### 5. Launch the Interactive Dashboard
+
+```powershell
+.\.venv\Scripts\python.exe scripts\run_dashboard.py --data-dir .causalevo_data/w5_demo --port 8765
+```
+
+Open `http://127.0.0.1:8765` to inspect:
+1. **Recovery@B Curves & Paired Statistical Tables** (Dev Pareto frontier, McNemar exact $p$, bootstrap 95% CI).
+2. **Interactive Execution Dependency Graph** (click any step node to inspect its 9-dim features, files, checkpoint ID, and evidence edges).
+3. **Control vs Treatment Recovery Records** (propensities $\pi_i$, lift $\widehat{\Delta}$, costs, and honest labels).
+4. **Immutable Policy Snapshot Registry & One-Click Rollback** (9-dim weight bars + audited rollback restricted to previously published snapshots).
+
+---
+
+## Documentation
+
+- Detailed architectural & statistical design notes: [docs/TECHNICAL_REPORT.md](docs/TECHNICAL_REPORT.md)

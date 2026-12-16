@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>CausalEvo — Execution-Dependency Recovery & Policy Evolution Dashboard</title>
+<style>
+  :root {
+    --bg: #0b1020;
+    --panel: #121a2f;
+    --panel-2: #18233f;
+    --border: #253459;
+    --text: #e6edf7;
+    --muted: #93a4c7;
+    --accent: #38bdf8;
+    --green: #34d399;
+    --amber: #fbbf24;
+    --red: #f87171;
+    --purple: #a78bfa;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: radial-gradient(circle at top right, #162246 0%, var(--bg) 52%);
+    color: var(--text);
+    line-height: 1.5;
+  }
+  header {
+    padding: 18px 28px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    background: rgba(11, 16, 32, 0.85);
+    backdrop-filter: blur(8px);
+    position: sticky;
+    top: 0;
+    z-index: 20;
+  }
+  .brand h1 { margin: 0; font-size: 20px; letter-spacing: 0.4px; }
+  .brand small { color: var(--muted); font-size: 12px; }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px;
+    padding: 4px 10px; border-radius: 999px; font-size: 12px; font-weight: 600;
+    border: 1px solid var(--border); background: var(--panel-2);
+  }
+  .pill.active { border-color: var(--green); color: var(--green); }
+  .pill.warn { border-color: var(--amber); color: var(--amber); }
+  .pill.err { border-color: var(--red); color: var(--red); }
+  main { max-width: 1420px; margin: 0 auto; padding: 22px 28px 48px; }
+  .kpi-grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 14px; margin-bottom: 22px;
+  }
+  .card {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 12px;
+    padding: 16px 18px;
+    box-shadow: 0 8px 24px rgba(0,0,0,0.22);
+  }
+  .kpi-label { color: var(--muted); font-size: 12px; text-transform: uppercase; letter-spacing: 0.6px; }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 6px; color: var(--accent); }
+  .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 2px; }
+  .tabs { display: flex; gap: 8px; margin-bottom: 18px; flex-wrap: wrap; }
+  .tab-btn {
+    padding: 8px 16px; border-radius: 8px; border: 1px solid var(--border);
+    background: var(--panel); color: var(--muted); cursor: pointer; font-weight: 600; font-size: 13px;
+  }
+  .tab-btn.active { background: var(--accent); color: #071120; border-color: var(--accent); }
+  .section { display: none; }
+  .section.active { display: block; }
+  .split-2 { display: grid; grid-template-columns: 1.55fr 1fr; gap: 16px; }
+  @media (max-width: 1024px) { .split-2 { grid-template-columns: 1fr; } }
+  select, button {
+    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
+    border-radius: 8px; padding: 7px 12px; font-size: 13px;
+  }
+  button.primary { background: var(--accent); color: #06101f; border-color: var(--accent); font-weight: 700; cursor: pointer; }
+  button.danger { background: rgba(248, 113, 113, 0.16); color: var(--red); border-color: var(--red); cursor: pointer; font-weight: 600; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); }
+  th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; }
+  tr:hover td { background: rgba(56, 189, 248, 0.05); }
+  .badge {
+    display: inline-block; padding: 2px 8px; border-radius: 6px; font-size: 11px; font-weight: 700;
+  }
+  .b-pos { background: rgba(52,211,153,0.18); color: var(--green); }
+  .b-neg { background: rgba(248,113,113,0.2); color: var(--red); }
+  .b-rec { background: rgba(56,189,248,0.18); color: var(--accent); }
+  .b-inc { background: rgba(148,163,184,0.18); color: var(--muted); }
+  .b-exp { background: rgba(167,139,250,0.2); color: var(--purple); }
+  .b-pat { background: rgba(56,189,248,0.2); color: var(--accent); }
+  .b-ver { background: rgba(251,191,36,0.2); color: var(--amber); }
+  .graph-wrap { overflow-x: auto; background: #0c1326; border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+  .feat-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; font-size: 12px; }
+  .feat-name { width: 165px; color: var(--muted); font-family: ui-monospace, monospace; }
+  .bar-bg { flex: 1; height: 10px; background: #0a1020; border-radius: 99px; overflow: hidden; border: 1px solid var(--border); }
+  .bar-fill { height: 100%; border-radius: 99px; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; }
+  .notice { padding: 10px 14px; border-radius: 8px; background: rgba(56,189,248,0.12); border: 1px solid var(--accent); font-size: 13px; margin-bottom: 14px; }
+</style>
+</head>
+<body>
+<header>
+  <div class="brand">
+    <h1>CausalEvo Observability &amp; Evolution Console</h1>
+    <small>Execution-Dependency Graph · Pre-Action Counterfactual Recovery · Multi-Head IPS Policy Evolution</small>
+  </div>
+  <div id="header-pills"></div>
+</header>
+
+<main>
+  <div class="kpi-grid" id="kpi-grid"></div>
+
+  <div class="tabs">
+    <button class="tab-btn active" data-tab="benchmark">1. Recovery@B &amp; Paired Stats</button>
+    <button class="tab-btn" data-tab="graph">2. Execution Dependency Graph</button>
+    <button class="tab-btn" data-tab="counterfactual">3. Control vs Treatment Records</button>
+    <button class="tab-btn" data-tab="policies">4. Policy Evolution &amp; Rollback</button>
+  </div>
+
+  <!-- TAB 1: BENCHMARK -->
+  <section id="tab-benchmark" class="section active">
+    <div id="bench-content" class="card">Loading benchmark report...</div>
+  </section>
+
+  <!-- TAB 2: DEPENDENCY GRAPH -->
+  <section id="tab-graph" class="section">
+    <div class="card" style="margin-bottom: 14px; display:flex; gap:12px; align-items:center; flex-wrap:wrap;">
+      <label for="run-select"><strong>Select Trajectory:</strong></label>
+      <select id="run-select" style="min-width: 380px;"></select>
+      <span id="run-meta" class="mono" style="color:var(--muted);"></span>
+    </div>
+    <div class="split-2">
+      <div class="card">
+        <h3 style="margin-top:0;">Execution Dependency DAG (Tiered Evidence Weights)</h3>
+        <div class="graph-wrap"><svg id="dep-svg" width="760" height="320"></svg></div>
+        <div style="margin-top:10px; font-size:12px; color:var(--muted);">
+          Legend: <span class="badge b-exp">Explorer</span> <span class="badge b-pat">Patcher</span> <span class="badge b-ver">Verifier</span>
+          · Red ring = Terminal Failure Anchor · Click any step node to inspect 9-dim ranker features &amp; checkpoint.
+        </div>
+      </div>
+      <div class="card" id="node-inspector">
+        <h3 style="margin-top:0;">Node Inspector</h3>
+        <p style="color:var(--muted);">Click a node in the dependency graph to inspect its 9-dim features, files, and symptom tags.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 3: CONTROL VS TREATMENT -->
+  <section id="tab-counterfactual" class="section">
+    <div class="card">
+      <h3 style="margin-top:0;">Counterfactual Recovery Records (Control vs Treatment &amp; Exact Marginal Inclusion Prob)</h3>
+      <div style="overflow-x:auto;">
+        <table id="rec-table">
+          <thead>
+            <tr>
+              <th>Task / Repo</th><th>Role · Step</th><th>Split / Purpose</th><th>Marginal &pi;<sub>i</sub></th>
+              <th>Control</th><th>Treatment</th><th>Lift &Delta;</th><th>Cost (USD)</th><th>Honest Label</th>
+            </tr>
+          </thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- TAB 4: POLICY EVOLUTION & ROLLBACK -->
+  <section id="tab-policies" class="section">
+    <div id="rollback-banner" class="notice" style="display:none;"></div>
+    <div class="split-2">
+      <div class="card">
+        <h3 style="margin-top:0;">Immutable Policy Snapshot Registry</h3>
+        <div style="overflow-x:auto;">
+          <table id="pol-table">
+            <thead>
+              <tr><th>Version</th><th>Parent</th><th>Objective</th><th>&lambda;</th><th>Train Repos</th><th>Status</th><th>Action</th></tr>
+            </thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" id="pol-weights-card">
+        <h3 style="margin-top:0;">Active Policy 9-Dim Weights</h3>
+        <div id="pol-weights-body" style="color:var(--muted);">Loading...</div>
+      </div>
+    </div>
+  </section>
+</main>
+
+<script>
+const ROLE_COLORS = { explorer: "#a78bfa", patcher: "#38bdf8", verifier: "#fbbf24" };
+const CURVE_COLORS = ["#94a3b8", "#f87171", "#fb923c", "#facc15", "#38bdf8", "#34d399", "#c084fc"];
+
+document.querySelectorAll(".tab-btn").forEach(btn => {
+  btn.addEventListener("click", () => {
+    document.querySelectorAll(".tab-btn").forEach(b => b.classList.remove("active"));
+    document.querySelectorAll(".section").forEach(s => s.classList.remove("active"));
+    btn.classList.add("active");
+    document.getElementById("tab-" + btn.dataset.tab).classList.add("active");
+  });
+});
+
+async function api(url, opts) {
+  const res = await fetch(url, opts);
+  const data = await res.json();
+  if (!res.ok) throw new Error(data.error || ("HTTP " + res.status));
+  return data;
+}
+
+function labelBadge(lbl) {
+  if (lbl === "PositiveEffect") return '<span class="badge b-pos">PositiveEffect</span>';
+  if (lbl === "NegativeEffect") return '<span class="badge b-neg">NegativeEffect</span>';
+  if (lbl === "Recovered") return '<span class="badge b-rec">Recovered</span>';
+  return `<span class="badge b-inc">${lbl}</span>`;
+}
+
+async function loadOverview() {
+  const ov = await api("/api/overview");
+  document.getElementById("header-pills").innerHTML = `
+    <span class="pill active">Active Policy: ${ov.active_policy_version || "none"}</span>
+    <span class="pill ${ov.mode === "live" ? "active" : "warn"}">Mode: ${ov.mode || "trace-only"}</span>
+  `;
+  const pos = ov.recovery_label_counts.PositiveEffect || 0;
+  const neg = ov.recovery_label_counts.NegativeEffect || 0;
+  document.getElementById("kpi-grid").innerHTML = `
+    <div class="card"><div class="kpi-label">Main / Forked Runs</div><div class="kpi-val">${ov.n_main_runs} / ${ov.n_forked_runs}</div><div class="kpi-sub">SQLite isolated branches</div></div>
+    <div class="card"><div class="kpi-label">Recovery Records</div><div class="kpi-val">${ov.n_recovery_records}</div><div class="kpi-sub">Positive: ${pos} · Negative: ${neg}</div></div>
+    <div class="card"><div class="kpi-label">Policy Snapshots</div><div class="kpi-val">${ov.n_policies}</div><div class="kpi-sub">Immutable versioned store</div></div>
+    <div class="card"><div class="kpi-label">Experiment ID</div><div class="kpi-val" style="font-size:17px;margin-top:12px;">${ov.experiment_id || "custom_db"}</div><div class="kpi-sub">Repo-isolated evaluation</div></div>
+  `;
+}
+
+function renderRecoveryCurveSVG(curves) {
+  const methods = Object.keys(curves);
+  if (!methods.length) return "";
+  const W = 720, H = 260, padL = 55, padR = 20, padT = 20, padB = 38;
+  const allPts = methods.flatMap(m => curves[m]);
+  const maxB = Math.max(...allPts.map(p => p.budget_cap), 0.001);
+  const sx = b => padL + (b / maxB) * (W - padL - padR);
+  const sy = r => H - padB - r * (H - padT - padB);
+
+  let grid = "";
+  for (let i = 0; i <= 4; i++) {
+    const r = i * 0.25;
+    const y = sy(r);
+    grid += `<line x1="${padL}" y1="${y}" x2="${W-padR}" y2="${y}" stroke="#243254" stroke-dasharray="3,3"/>`;
+    grid += `<text x="${padL-8}" y="${y+4}" text-anchor="end" fill="#93a4c7" font-size="11">${(r*100).toFixed(0)}%</text>`;
+  }
+  grid += `<text x="${W/2}" y="${H-6}" text-anchor="middle" fill="#93a4c7" font-size="11">Extra Recovery Budget Cap B (USD, max=$${maxB.toFixed(4)})</text>`;
+
+  let lines = "";
+  let legend = "";
+  methods.forEach((m, idx) => {
+    const color = CURVE_COLORS[idx % CURVE_COLORS.length];
+    const pts = curves[m].map(p => `${sx(p.budget_cap).toFixed(1)},${sy(p.selected_recovery_rate).toFixed(1)}`).join(" ");
+    const strokeW = m.startsWith("R5_evolved") ? 3.2 : 1.8;
+    lines += `<polyline fill="none" stroke="${color}" stroke-width="${strokeW}" points="${pts}" />`;
+    curves[m].forEach(p => {
+      lines += `<circle cx="${sx(p.budget_cap).toFixed(1)}" cy="${sy(p.selected_recovery_rate).toFixed(1)}" r="${m.startsWith("R5_evolved") ? 4 : 2.5}" fill="${color}" />`;
+    });
+    legend += `<span style="display:inline-flex;align-items:center;gap:5px;margin-right:12px;font-size:12px;"><span style="width:12px;height:3px;background:${color};display:inline-block;"></span>${m}</span>`;
+  });
+  return `<div class="graph-wrap"><svg width="${W}" height="${H}">${grid}${lines}</svg></div><div style="margin-top:8px;">${legend}</div>`;
+}
+
+async function loadBenchmark() {
+  const box = document.getElementById("bench-content");
+  try {
+    const rep = await api("/api/benchmark");
+    const mRows = Object.entries(rep.heldout_method_summary).map(([m, info]) => `
+      <tr>
+        <td class="mono"><strong>${m}</strong></td>
+        <td><strong>${(info.selected_recovery_rate*100).toFixed(1)}%</strong></td>
+        <td>${(info.oracle_recovery_rate*100).toFixed(1)}%</td>
+        <td class="mono">$${info.mean_extra_cost_usd.toFixed(6)}</td>
+        <td class="mono">${info.mean_extra_tokens.toFixed(1)}</td>
+      </tr>`).join("");
+
+    const cRows = rep.paired_comparisons.map(c => `
+      <tr>
+        <td class="mono">${c.method_b}</td>
+        <td>${c.n_paired}</td>
+        <td style="color:var(--green);font-weight:700;">${c.a_wins}</td>
+        <td style="color:var(--red);">${c.b_wins}</td>
+        <td class="mono">${(c.effect_delta >= 0 ? "+" : "") + (c.effect_delta*100).toFixed(1)}%</td>
+        <td class="mono">${c.mcnemar_exact_p.toFixed(4)}</td>
+        <td class="mono">[${(c.bootstrap_ci95_low*100).toFixed(1)}%, ${(c.bootstrap_ci95_high*100).toFixed(1)}%]</td>
+      </tr>`).join("");
+
+    const pRows = rep.dev_pareto_frontier.map(p => `
+      <tr>
+        <td class="mono">&lambda;=${p.cost_lambda}</td>
+        <td class="mono">${p.policy_version}</td>
+        <td>${(p.dev_selected_recovery_rate*100).toFixed(1)}%</td>
+        <td class="mono">$${p.dev_mean_extra_cost_usd.toFixed(6)}</td>
+      </tr>`).join("");
+
+    box.innerHTML = `
+      <div class="notice">
+        <strong>Repo-Isolated Protocol:</strong> Train <code>${rep.train_repos.join(", ")}</code> &rarr;
+        Dev Pareto &amp; Gate <code>${rep.dev_repos.join(", ")}</code> &rarr;
+        Frozen Unseen Held-Out <code>${rep.heldout_repos.join(", ")}</code>.
+        Promoted: <strong>${rep.promoted_policy_version}</strong> (<code>${rep.promotion_reason}</code>)
+      </div>
+      <div class="split-2">
+        <div>
+          <h3 style="margin-top:0;">Held-Out Recovery@B Curve (Selected Recovery)</h3>
+          ${renderRecoveryCurveSVG(rep.heldout_recovery_curves)}
+        </div>
+        <div>
+          <h3 style="margin-top:0;">Dev Split &lambda; Pareto Frontier</h3>
+          <table><thead><tr><th>&lambda;</th><th>Version</th><th>Dev Rec.</th><th>Mean USD</th></tr></thead><tbody>${pRows}</tbody></table>
+        </div>
+      </div>
+      <h3 style="margin-top:20px;">Held-Out Method Summary (Fixed Extra Budget)</h3>
+      <table><thead><tr><th>Method</th><th>Selected Recovery</th><th>Oracle Recovery</th><th>Mean Extra USD</th><th>Mean Tokens</th></tr></thead><tbody>${mRows}</tbody></table>
+      <h3 style="margin-top:20px;">Paired Comparisons (R5_evolved_recovery_budget vs Baselines)</h3>
+      <table><thead><tr><th>Baseline</th><th>n</th><th>R5 Wins</th><th>Base Wins</th><th>Delta</th><th>Exact McNemar p</th><th>Bootstrap 95% CI</th></tr></thead><tbody>${cRows}</tbody></table>
+    `;
+  } catch (e) {
+    box.innerHTML = `<p style="color:var(--muted);">No <code>benchmark_report.json</code> found next to SQLite DB (${e.message}). Run <code>scripts/run_benchmark.py</code> to generate full curves.</p>`;
+  }
+}
+
+async function loadRunsAndGraph() {
+  const data = await api("/api/runs?main_only=true");
+  const sel = document.getElementById("run-select");
+  sel.innerHTML = data.runs.map(r => `<option value="${r.run_id}">[${r.split}] ${r.repo} / ${r.task_id} (${r.status}, ${r.n_steps} steps)</option>`).join("");
+  sel.onchange = () => renderGraph(sel.value);
+  if (data.runs.length) renderGraph(sel.value);
+}
+
+async function renderGraph(runId) {
+  const g = await api(`/api/runs/${encodeURIComponent(runId)}/graph`);
+  document.getElementById("run-meta").textContent = `status=${g.status} · resolved=${g.resolved} · anchors=${g.terminal_anchors.length} · symptoms=[${g.run_symptoms.join(", ")}]`;
+  const svg = document.getElementById("dep-svg");
+  const n = g.nodes.length;
+  const W = Math.max(760, n * 135 + 60);
+  const H = 310;
+  svg.setAttribute("width", W);
+  svg.setAttribute("height", H);
+
+  const posById = {};
+  const roleY = { explorer: 78, patcher: 162, verifier: 244 };
+  g.nodes.forEach((node, idx) => {
+    posById[node.step_id] = { x: 75 + idx * 125, y: roleY[node.role] || 160, node };
+  });
+
+  let html = `<defs><marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6" markerHeight="6" orient="auto"><path d="M 0 0 L 10 5 L 0 10 z" fill="#64748b"/></marker></defs>`;
+  // Draw edges
+  g.edges.forEach(e => {
+    const a = posById[e.src_step_id], b = posById[e.dst_step_id];
+    if (!a || !b) return;
+    const stroke = e.weight >= 0.85 ? "#38bdf8" : (e.weight >= 0.5 ? "#94a3b8" : "#475569");
+    const mx = (a.x + b.x) / 2;
+    const my = (a.y + b.y) / 2 - (a.y === b.y ? 28 : 10);
+    html += `<path d="M ${a.x} ${a.y} Q ${mx} ${my} ${b.x} ${b.y}" fill="none" stroke="${stroke}" stroke-width="${1 + e.weight * 1.8}" opacity="0.75" marker-end="url(#arr)"/>`;
+    html += `<text x="${mx}" y="${my-3}" text-anchor="middle" fill="${stroke}" font-size="9.5">${e.edge_kind} (${e.weight.toFixed(2)})</text>`;
+  });
+  // Draw nodes
+  g.nodes.forEach(node => {
+    const p = posById[node.step_id];
+    const fill = ROLE_COLORS[node.role] || "#94a3b8";
+    const ring = node.is_anchor ? `stroke="#f87171" stroke-width="3.5"` : `stroke="#0b1020" stroke-width="2"`;
+    html += `<g class="g-node" data-sid="${node.step_id}" style="cursor:pointer;">
+      <circle cx="${p.x}" cy="${p.y}" r="22" fill="${fill}" ${ring} />
+      <text x="${p.x}" y="${p.y+4}" text-anchor="middle" fill="#08101f" font-weight="700" font-size="11">S${node.step_idx}</text>
+      <text x="${p.x}" y="${p.y+36}" text-anchor="middle" fill="#e6edf7" font-size="10">${node.tool_name || node.action_type}</text>
+    </g>`;
+  });
+  svg.innerHTML = html;
+
+  svg.querySelectorAll(".g-node").forEach(el => {
+    el.addEventListener("click", () => inspectNode(posById[el.dataset.sid].node));
+  });
+  if (g.nodes.length) inspectNode(g.nodes[0]);
+}
+
+function inspectNode(node) {
+  const feats = Object.entries(node.features || {}).map(([k, v]) => `
+    <div class="feat-row">
+      <div class="feat-name">${k}</div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${Math.min(100, Math.abs(v)*100).toFixed(1)}%;background:var(--accent);"></div></div>
+      <div class="mono" style="width:48px;text-align:right;">${Number(v).toFixed(3)}</div>
+    </div>`).join("");
+  document.getElementById("node-inspector").innerHTML = `
+    <h3 style="margin-top:0;">Step S${node.step_idx} · <span class="badge ${node.role==='explorer'?'b-exp':(node.role==='patcher'?'b-pat':'b-ver')}">${node.role}</span></h3>
+    <div class="mono" style="color:var(--muted);margin-bottom:10px;">
+      step_id: ${node.step_id}<br/>
+      checkpoint: ${node.checkpoint_id || "none"}<br/>
+      action: ${node.tool_name || node.action_type} · dist=${node.dist_to_anchor ?? "∞"} · max_ev=${node.max_path_evidence}<br/>
+      written: [${node.written_files.join(", ")}] · read: [${node.read_files.join(", ")}]<br/>
+      symptoms: [${node.symptom_tags.join(", ")}]
+    </div>
+    <h4 style="margin:10px 0 6px;">9-Dim Repo-Agnostic Ranker Features</h4>
+    ${feats || '<p style="color:var(--muted);">Not intervenable</p>'}
+  `;
+}
+
+async function loadRecoveryRecords() {
+  const data = await api("/api/recovery_records");
+  const tbody = document.querySelector("#rec-table tbody");
+  tbody.innerHTML = data.records.map(r => `
+    <tr>
+      <td><strong>${r.task_id}</strong><br/><span class="mono" style="color:var(--muted);">${r.repo}</span></td>
+      <td><span class="badge ${r.role==='explorer'?'b-exp':(r.role==='patcher'?'b-pat':'b-ver')}">${r.role}</span> S${r.step_idx}</td>
+      <td class="mono">${r.split} / ${r.purpose}</td>
+      <td class="mono">${r.marginal_inclusion_prob.toFixed(4)}</td>
+      <td class="mono">${r.control_pass_rate === null ? "-" : r.control_pass_rate.toFixed(2)}</td>
+      <td class="mono">${r.treatment_pass_rate === null ? "-" : r.treatment_pass_rate.toFixed(2)}</td>
+      <td class="mono">${r.estimated_lift === null ? "-" : (r.estimated_lift >= 0 ? "+" : "") + r.estimated_lift.toFixed(2)}</td>
+      <td class="mono">$${r.cost_usd.toFixed(6)}</td>
+      <td>${labelBadge(r.label)}</td>
+    </tr>`).join("") || '<tr><td colspan="9" style="color:var(--muted);">No recovery records stored yet.</td></tr>';
+}
+
+function renderWeights(policy) {
+  if (!policy) return;
+  const maxAbs = Math.max(...policy.weights.map(w => Math.abs(w)), 0.1);
+  const rows = policy.feature_names.map((fn, idx) => {
+    const w = policy.weights[idx] || 0;
+    const pct = Math.min(100, (Math.abs(w) / maxAbs) * 100);
+    const col = w >= 0 ? "var(--green)" : "var(--red)";
+    return `<div class="feat-row">
+      <div class="feat-name">${fn}</div>
+      <div class="bar-bg"><div class="bar-fill" style="width:${pct.toFixed(1)}%;background:${col};"></div></div>
+      <div class="mono" style="width:62px;text-align:right;color:${col};">${w >= 0 ? "+" : ""}${w.toFixed(4)}</div>
+    </div>`;
+  }).join("");
+  document.getElementById("pol-weights-body").innerHTML = `
+    <div class="mono" style="color:var(--muted);margin-bottom:10px;">
+      version: <strong>${policy.policy_version}</strong> · mode: ${policy.objective_mode} · &lambda;=${policy.cost_lambda} · intercept=${policy.intercept.toFixed(4)}<br/>
+      train_records: ${policy.n_train_records} · ESS: ${policy.metrics.effective_sample_size ?? "-"}
+    </div>
+    ${rows}
+  `;
+}
+
+async function loadPolicies() {
+  const data = await api("/api/policies");
+  const tbody = document.querySelector("#pol-table tbody");
+  let activePol = null;
+  tbody.innerHTML = data.policies.map(p => {
+    if (p.is_active) activePol = p;
+    const status = p.is_active
+      ? '<span class="badge b-pos">ACTIVE</span>'
+      : (p.was_activated ? '<span class="badge b-rec">Published</span>' : '<span class="badge b-inc">Archived/Rejected</span>');
+    const canRollback = !p.is_active && p.was_activated;
+    return `<tr>
+      <td class="mono"><strong>${p.policy_version}</strong></td>
+      <td class="mono">${p.parent_version || "-"}</td>
+      <td class="mono">${p.objective_mode}</td>
+      <td class="mono">${p.cost_lambda}</td>
+      <td class="mono">${p.train_repos.join(", ") || "-"}</td>
+      <td>${status}</td>
+      <td><button class="${canRollback ? "danger" : ""}" ${canRollback ? "" : "disabled"} onclick="doRollback('${p.policy_version}')">Rollback</button></td>
+    </tr>`;
+  }).join("");
+  renderWeights(activePol || data.policies[data.policies.length - 1]);
+}
+
+async function doRollback(ver) {
+  const banner = document.getElementById("rollback-banner");
+  try {
+    const res = await api("/api/policies/rollback", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({policy_version: ver}),
+    });
+    banner.style.display = "block";
+    banner.textContent = `Rolled back active policy to ${res.active_policy_version} (mode=${res.objective_mode}).`;
+    await Promise.all([loadOverview(), loadPolicies()]);
+  } catch (e) {
+    banner.style.display = "block";
+    banner.textContent = `Rollback refused: ${e.message}`;
+  }
+}
+
+(async function init() {
+  await Promise.all([loadOverview(), loadBenchmark(), loadRunsAndGraph(), loadRecoveryRecords(), loadPolicies()]);
+})();
+</script>
+</body>
+</html>

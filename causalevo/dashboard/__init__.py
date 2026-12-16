@@ -1,1 +1,1 @@
-"""W6 placeholder: Interactive recovery trace & Recovery@B dashboard."""
+"""CausalEvo interactive local observability & policy evolution dashboard."""

@@ -228,6 +228,19 @@ class SQLiteStore:
             row = conn.execute("SELECT payload_json FROM runs WHERE run_id = ?", (run_id,)).fetchone()
             return RunRecord.model_validate_json(row["payload_json"]) if row else None
 
+    def list_runs(self, *, split: str | None = None) -> list[RunRecord]:
+        with self._connect() as conn:
+            if split is None:
+                rows = conn.execute(
+                    "SELECT payload_json FROM runs ORDER BY started_at ASC"
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT payload_json FROM runs WHERE split = ? ORDER BY started_at ASC",
+                    (split,),
+                ).fetchall()
+            return [RunRecord.model_validate_json(r["payload_json"]) for r in rows]
+
     # --- Checkpoints ---
     def save_checkpoint(self, ckpt: Checkpoint) -> None:
         root_id = ckpt.root_run_id or ckpt.run_id

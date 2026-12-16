@@ -99,7 +99,7 @@ class CrossRepoBenchmarkRunner:
     ) -> None:
         if mode == "live" and llm_client is None:
             raise ValueError("mode='live' requires an OpenAICompatibleChatClient")
-        self.output_dir = Path(output_dir)
+        self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.mode = mode
         self.llm_client = llm_client

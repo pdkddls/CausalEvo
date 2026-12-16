@@ -458,7 +458,8 @@ def get_default_benchmark_tasks() -> list[BenchmarkTask]:
 
 def materialize_task_repo(task: BenchmarkTask, workspace_root: Path) -> tuple[Path, Callable[[Path], bool]]:
     """Create a real git repo for `task` + an isolated EXTERNAL hidden_eval_fn (unreadable by agents)."""
-    repo_dir = workspace_root / "repos" / task.task_id
+    ws_abs = Path(workspace_root).resolve()
+    repo_dir = (ws_abs / "repos" / task.task_id).resolve()
     repo_dir.mkdir(parents=True, exist_ok=True)
     subprocess.run(["git", "init"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "bench@causalevo.local"], cwd=repo_dir, check=True)
@@ -476,18 +477,19 @@ def materialize_task_repo(task: BenchmarkTask, workspace_root: Path) -> tuple[Pa
     subprocess.run(["git", "commit", "-m", f"init {task.task_id}"], cwd=repo_dir, check=True, capture_output=True)
 
     # Hidden test file stored strictly OUTSIDE repo_dir (physically inaccessible to MCP tools!)
-    hidden_dir = workspace_root / "hidden_tests" / task.task_id
+    hidden_dir = (ws_abs / "hidden_tests" / task.task_id).resolve()
     hidden_dir.mkdir(parents=True, exist_ok=True)
-    hidden_file = hidden_dir / "test_hidden.py"
+    hidden_file = (hidden_dir / "test_hidden.py").resolve()
     hidden_file.write_text(task.hidden_test_code, encoding="utf-8")
 
     def _hidden_eval(candidate_repo: Path) -> bool:
+        cand_abs = Path(candidate_repo).resolve()
         env = dict(os.environ)
         prev_pp = env.get("PYTHONPATH", "")
-        env["PYTHONPATH"] = str(candidate_repo) + (os.pathsep + prev_pp if prev_pp else "")
+        env["PYTHONPATH"] = str(cand_abs) + (os.pathsep + prev_pp if prev_pp else "")
         proc = subprocess.run(
             [sys.executable, "-m", "pytest", "-q", str(hidden_file)],
-            cwd=str(candidate_repo),
+            cwd=str(cand_abs),
             env=env,
             capture_output=True,
             check=False,
