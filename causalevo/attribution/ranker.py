@@ -1,16 +1,17 @@
 from __future__ import annotations
 
+import hashlib
 import random
 import time
 from dataclasses import dataclass, field
-from typing import Any, Callable, Protocol
+from typing import Callable, Protocol
 
 from causalevo.attribution.dependency_graph import (
     RANKER_FEATURE_NAMES,
     ExecutionDependencyGraph,
 )
 from causalevo.core.schemas import PolicySnapshot
-from causalevo.evaluation.budget import BudgetLedger
+from causalevo.evaluation.budget import BudgetExceededError, BudgetLedger
 
 
 @dataclass
@@ -20,7 +21,9 @@ class RankedCandidate:
     checkpoint_id: str
     role: str
     score: float
-    propensity: float = 1.0
+    propensity: float = 1.0  # Unbiased Top-K marginal inclusion probability pi_i
+    step_conditional_propensity: float = 1.0  # Step-t conditional selection probability q_t(i|H_{t-1})
+    marginal_inclusion_prob: float = 1.0  # Exact marginal inclusion probability pi_i in Top-K
     is_exploration: bool = False
     features: dict[str, float] = field(default_factory=dict)
     rationale: str = ""
@@ -31,6 +34,54 @@ class CandidateRanker(Protocol):
     policy_version: str
 
     def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]: ...
+
+
+def epsilon_inclusion_probabilities(n: int, k: int, epsilon: float) -> list[float]:
+    """Exact O(K*N) DP for marginal Top-K inclusion probabilities under sequential without-replacement
+    epsilon-greedy sampling over an ordered candidate list [0..n-1].
+
+    At each pick t (with m remaining items):
+      - With probability (1 - epsilon): pick the lowest-index remaining item (greedy head).
+      - With probability epsilon:       pick uniformly among all m remaining items (including greedy head).
+      - Remove the picked item and repeat without replacement for k picks.
+
+    Satisfies exact mathematical invariants:
+      - sum(pi) == min(k, n)
+      - k >= n  => pi_i == 1.0 for all i
+      - eps == 1.0 => pi_i == k / n for all i
+      - eps == 0.0 => pi_0..pi_{k-1} == 1.0, rest == 0.0
+      - For n=3, k=2, eps=0.3 => [0.970, 0.795, 0.235] (matches full-path enumeration)
+    """
+    if n < 0:
+        raise ValueError(f"n must be >= 0, got {n}")
+    if not (0.0 <= epsilon <= 1.0):
+        raise ValueError(f"epsilon must be in [0.0, 1.0], got {epsilon}")
+    if n == 0:
+        return []
+    if k <= 0:
+        return [0.0] * n
+    if k >= n:
+        return [1.0] * n
+
+    # dp[a] = probability that an unpicked item with `a` unpicked items strictly ahead of it
+    #         gets included during the remaining `t` picks (when m = n - k + t items remain).
+    dp = [0.0] * n
+    for t in range(1, k + 1):
+        m = n - k + t
+        next_dp = [0.0] * m
+        p_unif = epsilon / float(m)
+        # a == 0: item IS the current greedy head
+        p_self_head = (1.0 - epsilon) + p_unif
+        p_after_head = epsilon * float(m - 1) / float(m)
+        next_dp[0] = p_self_head + p_after_head * dp[0]
+        # 1 <= a <= m - 1: some item ahead is the current greedy head
+        for a in range(1, m):
+            p_ahead = (1.0 - epsilon) + (float(a) * p_unif)
+            p_after = float(m - 1 - a) * p_unif
+            tail_term = p_after * dp[a] if a < len(dp) else 0.0
+            next_dp[a] = p_unif + p_ahead * dp[a - 1] + tail_term
+        dp = next_dp
+    return dp
 
 
 DEFAULT_HEURISTIC_POLICY = PolicySnapshot(
@@ -56,7 +107,7 @@ DEFAULT_HEURISTIC_POLICY = PolicySnapshot(
 
 
 class LinearPolicyRanker:
-    """Scores intervenable nodes using a frozen PolicySnapshot (Round 0 heuristic OR W4 evolved)."""
+    """Scores intervenable nodes using an immutable frozen PolicySnapshot (Round 0 heuristic OR W4 evolved)."""
 
     def __init__(
         self,
@@ -64,7 +115,14 @@ class LinearPolicyRanker:
         *,
         name: str | None = None,
     ) -> None:
-        self.policy = policy or DEFAULT_HEURISTIC_POLICY
+        src = policy or DEFAULT_HEURISTIC_POLICY
+        if len(src.feature_names) != len(src.weights):
+            raise ValueError(
+                f"PolicySnapshot feature_names/weights length mismatch: "
+                f"{len(src.feature_names)} != {len(src.weights)}"
+            )
+        # Deep-copy to isolate ranker from any external mutation of the PolicySnapshot
+        self.policy = src.model_copy(deep=True)
         self.policy_version = self.policy.policy_version
         self.name = name or (
             "R4_dependency_graph_heuristic"
@@ -73,16 +131,20 @@ class LinearPolicyRanker:
         )
 
     def _score(self, feat: dict[str, float]) -> float:
-        total = self.policy.intercept
+        total = float(self.policy.intercept)
         for fname, w in zip(self.policy.feature_names, self.policy.weights):
-            total += w * feat.get(fname, 0.0)
-        return round(total, 6)
+            if fname not in feat:
+                raise KeyError(f"Required feature {fname!r} missing from candidate feature vector")
+            total += float(w) * float(feat[fname])
+        return total
 
     def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
         feat_map = graph.extract_features()
         ranked: list[RankedCandidate] = []
         for node in graph.intervenable_nodes():
-            feats = feat_map.get(node.step_id, {})
+            if node.step_id not in feat_map:
+                raise KeyError(f"Feature vector missing for intervenable step {node.step_id!r}")
+            feats = feat_map[node.step_id]
             sc = self._score(feats)
             ranked.append(
                 RankedCandidate(
@@ -92,13 +154,15 @@ class LinearPolicyRanker:
                     role=node.role,
                     score=sc,
                     propensity=1.0,
+                    step_conditional_propensity=1.0,
+                    marginal_inclusion_prob=1.0,
                     is_exploration=False,
-                    features=feats,
-                    rationale=f"policy={self.policy_version} score={sc:.3f}",
+                    features=dict(feats),
+                    rationale=f"policy={self.policy_version} score={sc:.4f}",
                 )
             )
-        # Stable tie-breaker: higher score first, then later step_idx (cheaper replay)
-        ranked.sort(key=lambda c: (c.score, c.step_idx), reverse=True)
+        # Deterministic tie-breaker: higher score first, then later step_idx, then step_id
+        ranked.sort(key=lambda c: (c.score, c.step_idx, c.step_id), reverse=True)
         return ranked
 
 
@@ -119,7 +183,9 @@ class LastStepRanker:
                 role=n.role,
                 score=float(n.step_idx),
                 propensity=1.0,
-                features=feat_map.get(n.step_id, {}),
+                step_conditional_propensity=1.0,
+                marginal_inclusion_prob=1.0,
+                features=dict(feat_map.get(n.step_id, {})),
                 rationale="reverse chronological (last-step retry)",
             )
             for n in nodes
@@ -135,21 +201,26 @@ class RandomRanker:
     def __init__(self, seed: int = 42) -> None:
         self.seed = seed
 
-    def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
+    def rank(self, graph: ExecutionDependencyGraph, *, top_k: int | None = None) -> list[RankedCandidate]:
         feat_map = graph.extract_features()
         nodes = list(graph.intervenable_nodes())
         rng = random.Random(f"{self.seed}:{graph.run_id}:{graph.branch_id}")
         rng.shuffle(nodes)
         n = max(1, len(nodes))
+        k_eff = min(n, top_k) if top_k is not None else 1
+        marg_prob = min(1.0, float(k_eff) / float(n))
         return [
             RankedCandidate(
                 step_id=node.step_id,
                 step_idx=node.step_idx,
                 checkpoint_id=str(node.checkpoint_id),
                 role=node.role,
-                score=round(float(n - pos) / n, 6),
-                propensity=round(1.0 / n, 6),
-                features=feat_map.get(node.step_id, {}),
+                score=float(n - pos) / float(n),
+                propensity=marg_prob,
+                step_conditional_propensity=1.0 / float(n - pos),
+                marginal_inclusion_prob=marg_prob,
+                is_exploration=True,
+                features=dict(feat_map.get(node.step_id, {})),
                 rationale=f"seeded random (seed={self.seed})",
             )
             for pos, node in enumerate(nodes)
@@ -167,7 +238,7 @@ class JudgeCallOutput:
 
 
 class LLMJudgeRanker:
-    """R3 baseline: flat-log LLM Judge whose own inference cost is billed to BudgetLedger."""
+    """R3 baseline: flat-log LLM Judge with preflight budget enforcement and explicit cost attribution."""
 
     name = "R3_llm_judge"
     policy_version = "baseline_llm_judge"
@@ -180,6 +251,8 @@ class LLMJudgeRanker:
     ) -> None:
         self.judge_fn = judge_fn
         self.budget = budget
+        self.last_call_cost_usd: float = 0.0
+        self.last_call_tokens: int = 0
 
     @staticmethod
     def _serialize_flat_trace(graph: ExecutionDependencyGraph) -> str:
@@ -192,10 +265,26 @@ class LLMJudgeRanker:
             )
         return "\n".join(lines)
 
-    def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
+    def rank(
+        self,
+        graph: ExecutionDependencyGraph,
+        *,
+        billing_run_id: str | None = None,
+        max_cost_usd: float | None = None,
+        max_tokens: int | None = None,
+    ) -> list[RankedCandidate]:
+        self.last_call_cost_usd = 0.0
+        self.last_call_tokens = 0
         intervenable = graph.intervenable_nodes()
         if not intervenable:
             return []
+
+        # W3.5 B02 / Chunk B P0-05: Preflight budget check BEFORE making ANY paid judge call!
+        if max_cost_usd is not None and max_cost_usd <= 0.0:
+            raise BudgetExceededError("LLMJudgeRanker refused: remaining USD budget <= 0")
+        if max_tokens is not None and max_tokens <= 0:
+            raise BudgetExceededError("LLMJudgeRanker refused: remaining token budget <= 0")
+
         feat_map = graph.extract_features()
         by_id = {n.step_id: n for n in intervenable}
         candidate_ids = [n.step_id for n in intervenable]
@@ -204,10 +293,13 @@ class LLMJudgeRanker:
         out = self.judge_fn(self._serialize_flat_trace(graph), candidate_ids)
         wall_s = time.perf_counter() - t0
 
+        bill_id = billing_run_id or graph.run_id
         if self.budget is not None:
-            self.budget.record(
-                run_id=graph.run_id,
-                step_idx=-1,
+            entry = self.budget.record(
+                run_id=bill_id,
+                root_run_id=graph.run_id,
+                branch_id=graph.branch_id,
+                step_idx=0,
                 role="llm_judge",
                 phase="ranking",
                 model_name=out.model_name,
@@ -217,6 +309,11 @@ class LLMJudgeRanker:
                 wall_clock_seconds=wall_s,
                 enforce_limit=False,
             )
+            self.last_call_cost_usd = entry.model_cost_usd
+            self.last_call_tokens = entry.input_tokens + entry.output_tokens
+        else:
+            self.last_call_cost_usd = float(out.reported_cost_usd or 0.0)
+            self.last_call_tokens = int(out.input_tokens + out.output_tokens)
 
         ordered: list[str] = []
         seen: set[str] = set()
@@ -224,6 +321,13 @@ class LLMJudgeRanker:
             if sid in by_id and sid not in seen:
                 ordered.append(sid)
                 seen.add(sid)
+
+        # W3.5 P1-11: Do NOT silently disguise completely invalid Judge output as valid ranking!
+        if not ordered:
+            raise ValueError(
+                f"LLMJudgeRanker returned zero valid candidate step IDs out of {len(out.ranked_step_ids)} items"
+            )
+
         for sid in candidate_ids:
             if sid not in seen:
                 ordered.append(sid)
@@ -235,9 +339,11 @@ class LLMJudgeRanker:
                 step_idx=by_id[sid].step_idx,
                 checkpoint_id=str(by_id[sid].checkpoint_id),
                 role=by_id[sid].role,
-                score=round((total - idx) / float(total), 6),
+                score=float(total - idx) / float(total),
                 propensity=1.0,
-                features=feat_map.get(sid, {}),
+                step_conditional_propensity=1.0,
+                marginal_inclusion_prob=1.0,
+                features=dict(feat_map.get(sid, {})),
                 rationale=out.rationale or "flat-log LLM judge ranking",
             )
             for idx, sid in enumerate(ordered)
@@ -245,10 +351,14 @@ class LLMJudgeRanker:
 
 
 class EpsilonExplorationSelector:
-    """Anti-selection-bias candidate selector for W4 training data collection.
+    """Anti-selection-bias without-replacement Top-K selector for W4 offline data collection.
 
-    With probability (1 - epsilon), picks the greedy top candidate; with probability epsilon,
-    samples uniformly over all candidates and logs exact selection propensity.
+    W3.5 Codex P0-01 Fix:
+    - Computes EXACT marginal Top-K inclusion probabilities pi_i via O(K*N) DP
+      (`epsilon_inclusion_probabilities`), satisfying sum(pi_i) == min(k, N).
+    - Records BOTH `step_conditional_propensity` q_t(i|H_{t-1}) AND `marginal_inclusion_prob` pi_i
+      with full float precision (no premature round(..., 6) that can underflow tiny propensities to 0).
+    - Sets `propensity = marginal_inclusion_prob` for unbiased candidate-level IPS weighting in W4.
     """
 
     def __init__(self, epsilon: float = 0.25, seed: int = 123) -> None:
@@ -266,45 +376,51 @@ class EpsilonExplorationSelector:
     ) -> list[RankedCandidate]:
         if not ranked or k <= 0:
             return []
-        rng = random.Random(f"{self.seed}:{run_key}")
+
+        eff_key = run_key
+        if not eff_key:
+            # Deterministic fallback derived from candidate identities (avoid constant empty key)
+            eff_key = hashlib.sha256("|".join(c.step_id for c in ranked).encode("utf-8")).hexdigest()[:16]
+
+        k_eff = min(k, len(ranked))
+        marginal_probs = epsilon_inclusion_probabilities(len(ranked), k_eff, self.epsilon)
+        marg_by_step = {cand.step_id: marginal_probs[idx] for idx, cand in enumerate(ranked)}
+
+        rng = random.Random(f"{self.seed}:{eff_key}")
         remaining = list(ranked)
         selected: list[RankedCandidate] = []
 
-        for _ in range(min(k, len(remaining))):
+        for _ in range(k_eff):
             n = len(remaining)
             explore = rng.random() < self.epsilon
             if explore:
                 pick_idx = rng.randrange(n)
                 picked = remaining.pop(pick_idx)
                 is_greedy_slot = pick_idx == 0
-                prop = (1.0 - self.epsilon) + (self.epsilon / n) if is_greedy_slot else (self.epsilon / n)
-                selected.append(
-                    RankedCandidate(
-                        step_id=picked.step_id,
-                        step_idx=picked.step_idx,
-                        checkpoint_id=picked.checkpoint_id,
-                        role=picked.role,
-                        score=picked.score,
-                        propensity=round(prop, 6),
-                        is_exploration=(not is_greedy_slot),
-                        features=dict(picked.features),
-                        rationale=f"{picked.rationale} [explore={not is_greedy_slot}]",
-                    )
+                cond_prob = (
+                    (1.0 - self.epsilon) + (self.epsilon / float(n))
+                    if is_greedy_slot
+                    else (self.epsilon / float(n))
                 )
             else:
                 picked = remaining.pop(0)
-                prop = (1.0 - self.epsilon) + (self.epsilon / n)
-                selected.append(
-                    RankedCandidate(
-                        step_id=picked.step_id,
-                        step_idx=picked.step_idx,
-                        checkpoint_id=picked.checkpoint_id,
-                        role=picked.role,
-                        score=picked.score,
-                        propensity=round(prop, 6),
-                        is_exploration=False,
-                        features=dict(picked.features),
-                        rationale=picked.rationale,
-                    )
+                is_greedy_slot = True
+                cond_prob = (1.0 - self.epsilon) + (self.epsilon / float(n))
+
+            marg_prob = marg_by_step[picked.step_id]
+            selected.append(
+                RankedCandidate(
+                    step_id=picked.step_id,
+                    step_idx=picked.step_idx,
+                    checkpoint_id=picked.checkpoint_id,
+                    role=picked.role,
+                    score=picked.score,
+                    propensity=marg_prob,
+                    step_conditional_propensity=cond_prob,
+                    marginal_inclusion_prob=marg_prob,
+                    is_exploration=(not is_greedy_slot),
+                    features=dict(picked.features),
+                    rationale=f"{picked.rationale} [explore={not is_greedy_slot}]",
                 )
+            )
         return selected

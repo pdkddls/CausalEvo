@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import math
 import random
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass
@@ -12,7 +12,20 @@ class RankingMetrics:
     recall_at_k: float
     k: int
     mrr: float
-    pruned_out_rate: float
+    pruned_out_rate: float  # Structural candidate-generation miss rate (GT absent from entire candidate list)
+
+
+@dataclass(frozen=True)
+class RecoveryAttempt:
+    """Single executed recovery attempt with monotonic cumulative spend for exact Recovery@B."""
+
+    attempt_idx: int
+    candidate_step_id: str | None
+    cumulative_cost_usd: float
+    cumulative_tokens: int
+    public_passed: bool
+    hidden_passed: bool
+    selected: bool
 
 
 @dataclass
@@ -25,6 +38,16 @@ class TaskRecoveryOutcome:
     extra_tokens: int
     control_pass_rate: float | None = None
     estimated_lift: float | None = None
+    attempts: tuple[RecoveryAttempt, ...] = field(default_factory=tuple)
+    termination_reason: str = ""
+    research_control_cost_usd: float = 0.0
+
+    def __post_init__(self) -> None:
+        if self.selected_recovered and not self.oracle_recovered:
+            raise ValueError(
+                f"Invariant violated for {self.task_id}/{self.method}: "
+                "selected_recovered cannot be True when oracle_recovered is False"
+            )
 
 
 @dataclass
@@ -33,6 +56,7 @@ class RecoveryCurvePoint:
     selected_recovery_rate: float
     oracle_recovery_rate: float
     n_selected_recovered: int
+    n_oracle_recovered: int
     n_total: int
 
 
@@ -59,37 +83,46 @@ def compute_ranking_metrics(
     *,
     k: int = 2,
 ) -> RankingMetrics:
+    """Compute Top-1, Hit/Recall@K, MRR, and structural candidate-pruned-out rate.
+
+    W3.5 Codex M01/M02 Fix:
+    - Validates k >= 1.
+    - Deduplicates ranked lists preserving order.
+    - Separates structural `pruned_out_rate` (GT absent from entire candidate list) from
+      ranking miss (`pos > k`, which is already `1 - recall_at_k`).
+    """
+    if k < 1:
+        raise ValueError(f"k must be >= 1, got {k}")
     if len(ranked_step_id_lists) != len(ground_truth_step_ids):
         raise ValueError("ranked_step_id_lists and ground_truth_step_ids must have equal length")
     n = len(ground_truth_step_ids)
     if n == 0:
-        return RankingMetrics(0, 0.0, 0.0, k, 0.0, 0.0)
+        raise ValueError("Cannot compute ranking metrics on empty case list")
 
     top1 = 0
     rec_k = 0
     rr_sum = 0.0
-    pruned = 0
+    structurally_pruned = 0
 
     for ranked, gt in zip(ranked_step_id_lists, ground_truth_step_ids):
-        if gt in ranked:
-            pos = ranked.index(gt) + 1
+        deduped = list(dict.fromkeys(ranked))
+        if gt in deduped:
+            pos = deduped.index(gt) + 1
             if pos == 1:
                 top1 += 1
             if pos <= k:
                 rec_k += 1
-            else:
-                pruned += 1
-            rr_sum += 1.0 / pos
+            rr_sum += 1.0 / float(pos)
         else:
-            pruned += 1
+            structurally_pruned += 1
 
     return RankingMetrics(
         n_cases=n,
-        top1_accuracy=round(top1 / n, 4),
-        recall_at_k=round(rec_k / n, 4),
+        top1_accuracy=top1 / float(n),
+        recall_at_k=rec_k / float(n),
         k=k,
-        mrr=round(rr_sum / n, 4),
-        pruned_out_rate=round(pruned / n, 4),
+        mrr=rr_sum / float(n),
+        pruned_out_rate=structurally_pruned / float(n),
     )
 
 
@@ -99,28 +132,56 @@ def compute_recovery_curve(
     *,
     use_tokens: bool = False,
 ) -> list[RecoveryCurvePoint]:
-    """Compute cumulative Recovery@B curve across a sorted grid of extra budget caps."""
+    """Compute cumulative Recovery@B curve across a sorted grid of extra budget caps.
+
+    W3.5 Codex M03/M04 Fix:
+    - Uses per-attempt cumulative spend (`outcome.attempts`) when present so earlier Oracle or
+      Selected successes at lower budget caps B are accurately preserved without information loss.
+    - Rejects duplicate task_ids or negative budget caps.
+    """
+    if not budget_grid:
+        raise ValueError("budget_grid must be non-empty")
+    if any(b < 0 for b in budget_grid):
+        raise ValueError("budget_grid values must be >= 0")
+
     n = len(outcomes)
     if n == 0:
-        return [RecoveryCurvePoint(b, 0.0, 0.0, 0, 0) for b in budget_grid]
+        raise ValueError("Cannot compute recovery curve on empty outcomes list")
+
+    task_ids = [o.task_id for o in outcomes]
+    if len(set(task_ids)) != len(task_ids):
+        raise ValueError("Duplicate task_id entries found in outcomes for recovery curve")
 
     points: list[RecoveryCurvePoint] = []
     for cap in budget_grid:
         sel = 0
         ora = 0
         for o in outcomes:
-            spend = float(o.extra_tokens if use_tokens else o.extra_cost_usd)
-            if spend <= cap + 1e-12:
-                if o.selected_recovered:
+            if o.attempts:
+                within = [
+                    a
+                    for a in o.attempts
+                    if float(a.cumulative_tokens if use_tokens else a.cumulative_cost_usd)
+                    <= cap + 1e-12
+                ]
+                if any(a.selected and a.hidden_passed for a in within):
                     sel += 1
-                if o.oracle_recovered:
+                if any(a.hidden_passed for a in within):
                     ora += 1
+            else:
+                spend = float(o.extra_tokens if use_tokens else o.extra_cost_usd)
+                if spend <= cap + 1e-12:
+                    if o.selected_recovered:
+                        sel += 1
+                    if o.oracle_recovered:
+                        ora += 1
         points.append(
             RecoveryCurvePoint(
                 budget_cap=cap,
-                selected_recovery_rate=round(sel / n, 4),
-                oracle_recovery_rate=round(ora / n, 4),
+                selected_recovery_rate=sel / float(n),
+                oracle_recovery_rate=ora / float(n),
                 n_selected_recovered=sel,
+                n_oracle_recovered=ora,
                 n_total=n,
             )
         )
@@ -128,13 +189,44 @@ def compute_recovery_curve(
 
 
 def exact_mcnemar_two_sided(n10: int, n01: int) -> float:
-    """Exact two-sided binomial McNemar p-value (zero scipy dependency)."""
+    """Exact two-sided binomial McNemar p-value computed in log-space (zero scipy dependency).
+
+    W3.5 Codex M05 Fix:
+    - Uses `math.lgamma` in log-space so large discordant counts like (1000, 1000) never overflow
+      or underflow `0.5 ** total`.
+    - Preserves full floating-point precision so tiny exact p-values like (22, 0) -> 2**-21
+      are never prematurely rounded to 0.0.
+    """
+    if n10 < 0 or n01 < 0:
+        raise ValueError(f"Discordant counts must be >= 0, got ({n10}, {n01})")
     total = n10 + n01
     if total == 0:
         return 1.0
     k = min(n10, n01)
-    tail = sum(math.comb(total, i) for i in range(0, k + 1)) * (0.5 ** total)
-    return min(1.0, round(2.0 * tail, 6))
+    log_half_n = -float(total) * math.log(2.0)
+    lg_total = math.lgamma(total + 1)
+
+    log_terms: list[float] = []
+    for i in range(0, k + 1):
+        log_p = lg_total - math.lgamma(i + 1) - math.lgamma(total - i + 1) + log_half_n
+        log_terms.append(log_p)
+
+    # Numerically stable log-sum-exp for one-sided tail
+    max_log = max(log_terms)
+    tail = math.exp(max_log) * sum(math.exp(lp - max_log) for lp in log_terms)
+    return min(1.0, 2.0 * tail)
+
+
+def _linear_quantile(sorted_vals: list[float], q: float) -> float:
+    """Standard linear-interpolation quantile (NumPy/Hyndman-Fan type 7)."""
+    n = len(sorted_vals)
+    if n == 1:
+        return sorted_vals[0]
+    pos = q * float(n - 1)
+    lo = int(math.floor(pos))
+    hi = min(n - 1, lo + 1)
+    frac = pos - float(lo)
+    return sorted_vals[lo] * (1.0 - frac) + sorted_vals[hi] * frac
 
 
 def paired_comparison(
@@ -145,9 +237,27 @@ def paired_comparison(
     *,
     n_bootstrap: int = 2000,
     seed: int = 42,
+    allow_intersection: bool = False,
 ) -> PairedComparisonReport:
-    """Paired win/loss/tie, net effect size, exact McNemar p-value, and paired bootstrap 95% CI."""
-    shared_ids = sorted(set(outcomes_a.keys()) & set(outcomes_b.keys()))
+    """Paired win/loss/tie, net effect size, exact McNemar p-value, and paired bootstrap 95% CI.
+
+    W3.5 Codex M06/M07 Fix:
+    - Refuses silently dropping unmatched tasks unless `allow_intersection=True`.
+    - Strictly rejects non-bool outcome values (e.g. `"False"` or `None`).
+    - Validates `n_bootstrap >= 1` and computes exact linearly interpolated 2.5% / 97.5% quantiles.
+    """
+    if n_bootstrap < 1:
+        raise ValueError(f"n_bootstrap must be >= 1, got {n_bootstrap}")
+
+    keys_a = set(outcomes_a.keys())
+    keys_b = set(outcomes_b.keys())
+    if not allow_intersection and keys_a != keys_b:
+        raise ValueError(
+            f"Unpaired task sets between {method_a!r} and {method_b!r}: "
+            f"only_in_a={sorted(keys_a - keys_b)[:5]}, only_in_b={sorted(keys_b - keys_a)[:5]}"
+        )
+
+    shared_ids = sorted(keys_a & keys_b)
     n = len(shared_ids)
     if n == 0:
         raise ValueError("No overlapping task IDs between outcomes_a and outcomes_b")
@@ -159,23 +269,28 @@ def paired_comparison(
     diffs: list[int] = []
 
     for tid in shared_ids:
-        a = bool(outcomes_a[tid])
-        b = bool(outcomes_b[tid])
-        if a and not b:
+        raw_a = outcomes_a[tid]
+        raw_b = outcomes_b[tid]
+        if type(raw_a) is not bool or type(raw_b) is not bool:
+            raise TypeError(
+                f"Outcome values for task {tid!r} must be strict bool, got "
+                f"({type(raw_a).__name__}, {type(raw_b).__name__})"
+            )
+        if raw_a and not raw_b:
             a_wins += 1
             diffs.append(1)
-        elif b and not a:
+        elif raw_b and not raw_a:
             b_wins += 1
             diffs.append(-1)
-        elif a and b:
+        elif raw_a and raw_b:
             both_pass += 1
             diffs.append(0)
         else:
             both_fail += 1
             diffs.append(0)
 
-    rate_a = (a_wins + both_pass) / n
-    rate_b = (b_wins + both_pass) / n
+    rate_a = (a_wins + both_pass) / float(n)
+    rate_b = (b_wins + both_pass) / float(n)
     delta = rate_a - rate_b
     p_val = exact_mcnemar_two_sided(a_wins, b_wins)
 
@@ -183,10 +298,10 @@ def paired_comparison(
     boot_deltas: list[float] = []
     for _ in range(n_bootstrap):
         s = sum(diffs[rng.randrange(n)] for _ in range(n))
-        boot_deltas.append(s / n)
+        boot_deltas.append(s / float(n))
     boot_deltas.sort()
-    lo_idx = max(0, int(0.025 * n_bootstrap))
-    hi_idx = min(n_bootstrap - 1, int(0.975 * n_bootstrap))
+    ci_lo = _linear_quantile(boot_deltas, 0.025)
+    ci_hi = _linear_quantile(boot_deltas, 0.975)
 
     return PairedComparisonReport(
         method_a=method_a,
@@ -196,10 +311,10 @@ def paired_comparison(
         b_wins=b_wins,
         both_pass=both_pass,
         both_fail=both_fail,
-        rate_a=round(rate_a, 4),
-        rate_b=round(rate_b, 4),
-        effect_delta=round(delta, 4),
+        rate_a=rate_a,
+        rate_b=rate_b,
+        effect_delta=delta,
         mcnemar_exact_p=p_val,
-        bootstrap_ci95_low=round(boot_deltas[lo_idx], 4),
-        bootstrap_ci95_high=round(boot_deltas[hi_idx], 4),
+        bootstrap_ci95_low=ci_lo,
+        bootstrap_ci95_high=ci_hi,
     )

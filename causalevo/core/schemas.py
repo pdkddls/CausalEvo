@@ -153,7 +153,15 @@ class StepEvent(BaseModel):
 
 
 class RecoveryRecord(BaseModel):
-    """Structured cross-task recovery experience calibrated with Control replay."""
+    """Structured cross-task recovery experience calibrated with Control replay.
+
+    W3.5 Codex Hardening:
+    - Carries strict experiment isolation metadata (`split`, `purpose`, `experiment_id`).
+    - Separates `step_conditional_propensity` q_t(i|H_{t-1}) from exact `marginal_inclusion_prob` pi_i.
+    - Stores raw binary outcomes and actual costs so W4 learns p_T(x), p_C(x), c_T(x) directly
+      instead of regressing on high-variance `lift / max(cost, 1e-6)`.
+    - Distinguishes `NegativeEffect` (treatment worse than control) and explicit `hidden_eval_present`.
+    """
 
     record_id: str
     task_id: str
@@ -163,20 +171,31 @@ class RecoveryRecord(BaseModel):
     role: str
     step_idx: int
     state_hash: str
+    split: Literal["train", "val", "test", "smoke"] = "smoke"
+    purpose: Literal["offline_collection", "online_eval", "debug"] = "offline_collection"
+    experiment_id: str = ""
     symptom_tags: list[str] = Field(default_factory=list)
     graph_features: dict[str, float] = Field(default_factory=dict)
     candidate_set: list[str] = Field(default_factory=list)
-    selection_propensity: float = 1.0
+    selection_propensity: float = 1.0  # Backward-compatible alias for marginal_inclusion_prob
+    step_conditional_propensity: float = 1.0
+    marginal_inclusion_prob: float = 1.0
     is_exploration: bool = False
     original_action: dict[str, Any] = Field(default_factory=dict)
     alternative_action: dict[str, Any] = Field(default_factory=dict)
     intervention_type: str = ""
     control_pass_rate: float | None = None
     treatment_pass_rate: float | None = None
+    raw_control_outcomes: list[bool] = Field(default_factory=list)
+    raw_treatment_outcomes: list[bool] = Field(default_factory=list)
+    raw_treatment_costs_usd: list[float] = Field(default_factory=list)
+    hidden_eval_present: bool = False
     estimated_lift: float | None = None
     cost_usd: float = 0.0
-    cost_normalized_utility: float | None = None
-    label: Literal["Suspected", "Recovered", "PositiveEffect", "Inconclusive"] = "Suspected"
+    cost_normalized_utility: float | None = None  # Diagnostic only; DO NOT regress on lift/cost in W4!
+    label: Literal[
+        "Suspected", "Recovered", "PositiveEffect", "NegativeEffect", "Inconclusive"
+    ] = "Suspected"
     policy_version: str = "heuristic_v0"
     created_at: str = Field(default_factory=utc_now_iso)
 

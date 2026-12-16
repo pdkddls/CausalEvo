@@ -100,12 +100,16 @@ CREATE TABLE IF NOT EXISTS recovery_records (
     checkpoint_id TEXT NOT NULL,
     role TEXT NOT NULL,
     step_idx INTEGER NOT NULL,
+    split TEXT NOT NULL DEFAULT 'smoke',
+    purpose TEXT NOT NULL DEFAULT 'offline_collection',
+    experiment_id TEXT NOT NULL DEFAULT '',
     label TEXT NOT NULL,
     policy_version TEXT NOT NULL,
     created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_recovery_repo ON recovery_records(repo);
+CREATE INDEX IF NOT EXISTS idx_recovery_split_purpose ON recovery_records(split, purpose);
 
 CREATE TABLE IF NOT EXISTS policy_snapshots (
     policy_version TEXT PRIMARY KEY,
@@ -358,8 +362,9 @@ class SQLiteStore:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO recovery_records
-                (record_id, task_id, repo, run_id, checkpoint_id, role, step_idx, label, policy_version, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                (record_id, task_id, repo, run_id, checkpoint_id, role, step_idx,
+                 split, purpose, experiment_id, label, policy_version, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     rec.record_id,
@@ -369,6 +374,9 @@ class SQLiteStore:
                     rec.checkpoint_id,
                     rec.role,
                     rec.step_idx,
+                    rec.split,
+                    rec.purpose,
+                    rec.experiment_id,
                     rec.label,
                     rec.policy_version,
                     rec.created_at,
@@ -376,18 +384,55 @@ class SQLiteStore:
                 ),
             )
 
-    def list_recovery_records(self, repo: str | None = None) -> list[RecoveryRecord]:
+    def list_recovery_records(
+        self,
+        repo: str | None = None,
+        *,
+        split: str | None = None,
+        purpose: str | None = None,
+        experiment_id: str | None = None,
+    ) -> list[RecoveryRecord]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if repo is not None:
+            clauses.append("repo = ?")
+            params.append(repo)
+        if split is not None:
+            clauses.append("split = ?")
+            params.append(split)
+        if purpose is not None:
+            clauses.append("purpose = ?")
+            params.append(purpose)
+        if experiment_id is not None:
+            clauses.append("experiment_id = ?")
+            params.append(experiment_id)
+        where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
-            if repo is None:
-                rows = conn.execute(
-                    "SELECT payload_json FROM recovery_records ORDER BY created_at ASC"
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    "SELECT payload_json FROM recovery_records WHERE repo = ? ORDER BY created_at ASC",
-                    (repo,),
-                ).fetchall()
+            rows = conn.execute(
+                f"SELECT payload_json FROM recovery_records {where} ORDER BY created_at ASC",
+                tuple(params),
+            ).fetchall()
             return [RecoveryRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    def list_training_recovery_records(
+        self,
+        *,
+        allowed_repos: set[str] | None = None,
+        excluded_repos: set[str] | None = None,
+        experiment_id: str | None = None,
+    ) -> list[RecoveryRecord]:
+        """Strict W4 training view: ONLY `split='train'` AND `purpose='offline_collection'`."""
+        records = self.list_recovery_records(
+            split="train", purpose="offline_collection", experiment_id=experiment_id
+        )
+        out: list[RecoveryRecord] = []
+        for rec in records:
+            if allowed_repos is not None and rec.repo not in allowed_repos:
+                continue
+            if excluded_repos is not None and rec.repo in excluded_repos:
+                continue
+            out.append(rec)
+        return out
 
     # --- Policy Snapshots & Rollback ---
     def save_policy_snapshot(self, policy: PolicySnapshot, *, activate: bool = False) -> None:

@@ -95,6 +95,7 @@ class RoleExecutionOutcome:
     observed_pytest_pass: bool = False
     last_pytest_returncode: int | None = None
     last_pytest_artifact_sha256: str | None = None
+    overridden_step_id: str | None = None
 
 
 class RoleRunner:
@@ -166,6 +167,7 @@ class RoleRunner:
         observed_pytest_pass = False
         last_pytest_rc: int | None = None
         last_pytest_artifact_sha: str | None = None
+        overridden_step_id: str | None = None
 
         upstream_handoff: dict[str, Any] | None = None
         if role == "patcher" and finding is not None:
@@ -232,14 +234,17 @@ class RoleRunner:
             )
             last_ckpt_id = ckpt.checkpoint_id
 
-            if turn_offset == 0 and override_first_decision is not None:
-                decision = override_first_decision
+            used_override = turn_offset == 0 and override_first_decision is not None
+            if used_override:
+                decision = override_first_decision  # type: ignore[assignment]
             else:
                 decision = policy.decide(compiled, local_turn)
             decisions_made += 1
 
             step_retry_inc = retry_increment_on_first_step if turn_offset == 0 else 0
             step_id = f"st_{rr}_{branch_id}_{current_step}"
+            if used_override:
+                overridden_step_id = step_id
 
             if decision.done or not decision.tool_name:
                 final_finding = decision.finding
@@ -394,4 +399,5 @@ class RoleRunner:
             observed_pytest_pass=observed_pytest_pass,
             last_pytest_returncode=last_pytest_rc,
             last_pytest_artifact_sha256=last_pytest_artifact_sha,
+            overridden_step_id=overridden_step_id,
         )

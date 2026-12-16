@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Callable
 
 from causalevo.core.schemas import (
+    BudgetLimits,
     BudgetSummary,
     ContextMetrics,
     FindingPacket,
@@ -41,6 +42,8 @@ class TeamRunResult:
     attempts: int = 0
     verifier_compiled_messages: list[dict[str, str]] = field(default_factory=list)
     restored_branch: RestoredBranch | None = None
+    overridden_step_id: str | None = None
+    hidden_eval_passed: bool | None = None
 
 
 def _deterministic_git_patch(repo_dir: Path) -> tuple[list[str], str]:
@@ -203,6 +206,8 @@ class DeterministicController:
         pending_turns = initial_working_turns
         pending_local_turn = start_local_turn
         pending_recalled = initial_recalled_count
+        overridden_step_id: str | None = None
+        hidden_eval_passed: bool | None = None
 
         try:
             # Stage 1: Explorer (run only if starting at explorer)
@@ -225,6 +230,8 @@ class DeterministicController:
                     parent_checkpoint_id=last_ckpt,
                     phase=phase,
                 )
+                if exp_out.overridden_step_id is not None:
+                    overridden_step_id = exp_out.overridden_step_id
                 pending_override = None
                 pending_turns = []
                 pending_local_turn = 0
@@ -274,6 +281,8 @@ class DeterministicController:
                         phase=phase,
                         retry_increment_on_first_step=retry_inc,
                     )
+                    if pat_out.overridden_step_id is not None:
+                        overridden_step_id = pat_out.overridden_step_id
                     pending_override = None
                     pending_turns = []
                     pending_local_turn = 0
@@ -310,6 +319,8 @@ class DeterministicController:
                     patch_proposal=patch_proposal,
                     phase=phase,
                 )
+                if ver_out.overridden_step_id is not None:
+                    overridden_step_id = ver_out.overridden_step_id
                 pending_override = None
                 pending_turns = []
                 pending_local_turn = 0
@@ -357,6 +368,7 @@ class DeterministicController:
                     wall_clock_seconds=eval_secs,
                     enforce_limit=False,
                 )
+                hidden_eval_passed = passed
                 run_rec.resolved = passed
                 run_rec.status = "passed" if passed else "failed"
             else:
@@ -368,10 +380,14 @@ class DeterministicController:
             run_rec.status = "budget_exhausted"
             run_rec.resolved = False
             run_rec.metadata["budget_error"] = str(exc)
+            if hidden_eval_fn is not None:
+                hidden_eval_passed = False
         except Exception as exc:
             run_rec.status = "error"
             run_rec.resolved = False
             run_rec.metadata["error"] = repr(exc)
+            if hidden_eval_fn is not None:
+                hidden_eval_passed = False
         finally:
             run_rec.finished_at = utc_now_iso()
             self.store.save_run(run_rec)
@@ -386,6 +402,8 @@ class DeterministicController:
             attempts=attempts,
             verifier_compiled_messages=verifier_messages,
             restored_branch=restored_branch,
+            overridden_step_id=overridden_step_id,
+            hidden_eval_passed=hidden_eval_passed,
         )
 
     def run_task(
@@ -451,6 +469,7 @@ class DeterministicController:
         phase: str = "intervention",
         mode: str = "counterfactual_resume",
         hidden_eval_fn: Callable[[Path], bool] | None = None,
+        extra_budget_limits: BudgetLimits | None = None,
     ) -> TeamRunResult:
         """P0-1: Restore workspace + exact FSM state from ANY historical Checkpoint and finish team run."""
         ckpt = self.store.get_checkpoint(checkpoint_id)
@@ -469,8 +488,24 @@ class DeterministicController:
         branch_run_id = f"{ckpt.root_run_id or ckpt.run_id}__{branch_id}"
         root_run_id = ckpt.root_run_id or ckpt.run_id
 
-        # P0-6: Inherit parent's exact remaining budget instead of granting a fresh full budget!
-        self.budget.register_branch_limits(branch_run_id, ckpt.remaining_budget)
+        # P0-6 / W3.5 B01-B03:
+        # - When `extra_budget_limits` is supplied (online recovery under explicit extra cap B),
+        #   bind the branch strictly to that remaining incremental budget (USD + tokens + steps + wall).
+        # - Otherwise inherit the parent Checkpoint's exact remaining budget.
+        if extra_budget_limits is not None:
+            self.budget.register_branch_limits(
+                branch_run_id,
+                {
+                    "remaining_tokens": max(0, int(extra_budget_limits.max_tokens)),
+                    "remaining_cost_usd": max(0.0, float(extra_budget_limits.max_cost_usd)),
+                    "remaining_wall_clock_seconds": max(
+                        0.0, float(extra_budget_limits.max_wall_clock_seconds)
+                    ),
+                    "remaining_steps": max(0, int(extra_budget_limits.max_steps)),
+                },
+            )
+        else:
+            self.budget.register_branch_limits(branch_run_id, ckpt.remaining_budget)
 
         # Bind a fresh branch-isolated RoleMCPProxy & restore authorized artifact grants
         branch_proxy = RoleMCPProxy(

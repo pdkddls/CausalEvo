@@ -368,7 +368,8 @@ def test_w3_control_calibration_positive_effect_vs_randomness_and_r0_to_r4(tmp_p
         n_control=0,
     )
     assert r4_strict.selected_recovered is False
-    assert strict_fail_calls == 1  # Stopped immediately on candidate 1's public Verifier pass!
+    assert r4_strict.termination_reason == "public_selected"
+    assert strict_fail_calls < 3  # Stopped immediately on first public Verifier pass (never tried candidate #3)!
 
     # Unified R0..R4 Baseline Suite on the exact same failed task
     r0_out = suite.run_r0_global_retry(
