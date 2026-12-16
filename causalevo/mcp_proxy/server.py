@@ -125,7 +125,7 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def list_files(subdir: str = ".", pattern: str = "*", max_files: int = 200) -> str:
-        """List workspace files under subdir matching glob pattern (read-only, skips symlinks)."""
+        """List workspace files under relative subdir matching glob pattern (default '.', '*', up to max_files)."""
         base = safe_resolve_in_repo(root, subdir)
         if not base.exists():
             raise FileNotFoundError(f"Directory not found: {subdir}")
@@ -144,7 +144,7 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def read_file_lines(path: str, start_line: int = 1, end_line: int = 120) -> str:
-        """Read numbered lines [start_line, end_line] of a workspace file (read-only)."""
+        """Read 1-based inclusive numbered lines [start_line, end_line] of a repo-relative file path."""
         target = safe_resolve_in_repo(root, path)
         if not _is_regular_non_symlink(target):
             raise FileNotFoundError(f"Regular file not found: {path}")
@@ -156,7 +156,7 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def search_text(query: str, subdir: str = ".", max_hits: int = 40) -> str:
-        """Search text or regex across regular workspace files (read-only, skips symlinks)."""
+        """Search regex/text query across workspace files under relative subdir (default '.', up to max_hits)."""
         base = safe_resolve_in_repo(root, subdir)
         regex = re.compile(query)
         results: list[str] = []
@@ -226,12 +226,12 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def read_artifact(sha256: str, start_line: int = 1, end_line: int = 80) -> str:
-        """Read lines from an offloaded content-addressed artifact handle."""
+        """Read 1-based inclusive lines [start_line, end_line] from an authorized offloaded artifact sha256."""
         return artifacts.read_lines(sha256, start_line=start_line, end_line=end_line)
 
     @mcp.tool()
     def apply_file_edit(path: str, old_text: str, new_text: str) -> str:
-        """Replace a unique exact snippet inside a non-test workspace file."""
+        """Replace one exact unique old_text snippet with new_text in a repo-relative non-test file path."""
         target = safe_resolve_in_repo(root, path)
         rel = target.relative_to(root).as_posix()
         if is_protected_test_path(rel):
@@ -262,7 +262,7 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def run_pytest(target: str = "", extra_args: str = "-q") -> str:
-        """Run pytest inside workspace with strictly allowlisted flags and positional target guard."""
+        """Run pytest on repo-relative target path (empty for all) with space-separated allowlisted extra_args (e.g. '-q', '-v', '-x', '--tb=short')."""
         cmd = [py_exe, "-m", "pytest"]
         for tok in extra_args.split():
             if tok not in ALLOWED_PYTEST_FLAGS:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -121,6 +122,60 @@ def _truncate_middle(text: str, max_len: int) -> str:
     return text[:head] + marker + text[-tail:]
 
 
+def _compact_tool_parameters(tool_spec: dict[str, Any]) -> dict[str, Any]:
+    """Build a compact JSON Schema parameter contract from live MCP input_schema."""
+    raw_schema = tool_spec.get("input_schema")
+    if isinstance(raw_schema, dict) and isinstance(raw_schema.get("properties"), dict):
+        compact_props: dict[str, Any] = {}
+        for pname, pinfo in raw_schema["properties"].items():
+            if not isinstance(pinfo, dict):
+                continue
+            entry: dict[str, Any] = {}
+            if "type" in pinfo:
+                entry["type"] = pinfo["type"]
+            elif "anyOf" in pinfo:
+                entry["anyOf"] = [
+                    {k: v for k, v in sub.items() if k != "title"}
+                    for sub in pinfo["anyOf"]
+                    if isinstance(sub, dict)
+                ]
+            if "default" in pinfo:
+                entry["default"] = pinfo["default"]
+            if "description" in pinfo:
+                entry["description"] = pinfo["description"]
+            compact_props[pname] = entry
+        out: dict[str, Any] = {
+            "type": "object",
+            "properties": compact_props,
+            "required": list(raw_schema.get("required") or []),
+            "additionalProperties": False,
+        }
+        return out
+    params = list(tool_spec.get("params") or [])
+    return {
+        "type": "object",
+        "properties": {p: {} for p in params},
+        "additionalProperties": False,
+    }
+
+
+def _render_tool_catalog(allowed_tool_specs: list[dict[str, Any]]) -> str:
+    """Render deterministic, compact JSON tool contracts (single source of truth from MCP)."""
+    contracts = [
+        {
+            "name": t["name"],
+            "description": t.get("description", ""),
+            "parameters": _compact_tool_parameters(t),
+        }
+        for t in allowed_tool_specs
+    ]
+    return (
+        "Use ONLY the listed tool names and exact argument keys from each tool's parameters schema. "
+        "Do NOT invent parameter names.\n"
+        + json.dumps(contracts, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 class RoleContextCompiler:
     """Compiles prefix-cache-friendly, role-isolated contexts with Observation Masking & hard cap."""
 
@@ -146,12 +201,9 @@ class RoleContextCompiler:
         offloaded_count = 0
         referenced_artifacts: list[str] = []
 
-        # 1. Stable cacheable prefix: System prompt + role-scoped MCP tool catalog
-        tool_catalog = "\n".join(
-            f"- {t['name']}({', '.join(t.get('params', []))}): {t.get('description', '')}"
-            for t in allowed_tool_specs
-        )
-        system_content = f"{policy.system_prompt}\n\nAllowed MCP Tools:\n{tool_catalog}"
+        # 1. Stable cacheable prefix: System prompt + full role-scoped MCP JSON tool contracts
+        tool_catalog = _render_tool_catalog(allowed_tool_specs)
+        system_content = f"{policy.system_prompt}\n\n## Allowed MCP Tools\n{tool_catalog}"
         messages.append({"role": "system", "content": system_content})
         raw_chars += len(system_content)
 

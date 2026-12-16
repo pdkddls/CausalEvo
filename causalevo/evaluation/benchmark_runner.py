@@ -7,9 +7,10 @@ from typing import Any, Callable, Literal
 
 from causalevo.attribution.policy_evolver import EvolutionResult, PolicyEvolver
 from causalevo.attribution.ranker import (
-    DEFAULT_HEURISTIC_POLICY,
     CandidateRanker,
     EpsilonExplorationSelector,
+    LastEffectiveWriteRanker,
+    LastPatcherRanker,
     LastStepRanker,
     LinearPolicyRanker,
     LLMJudgeRanker,
@@ -17,11 +18,13 @@ from causalevo.attribution.ranker import (
 )
 from causalevo.core.schemas import BudgetLimits, PolicySnapshot
 from causalevo.evaluation.baselines import FailedTaskSpec, RecoveryBaselineSuite
-from causalevo.evaluation.budget import BudgetLedger
+from causalevo.evaluation.budget import BudgetExceededError, BudgetLedger
 from causalevo.evaluation.metrics import (
     PairedComparisonReport,
     RecoveryCurvePoint,
     TaskRecoveryOutcome,
+    compute_end_to_end_resolution,
+    compute_false_recovery_rate,
     compute_recovery_curve,
     paired_comparison,
 )
@@ -45,6 +48,10 @@ from causalevo.runtime.role_runner import RolePolicy
 from causalevo.tracing.artifacts import ContentAddressedArtifactStore
 
 
+class GlobalBudgetStopError(BudgetExceededError):
+    """Raised when cumulative benchmark spend hits the configured `--max-total-cost-usd` stop-loss."""
+
+
 @dataclass
 class ParetoPoint:
     cost_lambda: float
@@ -63,7 +70,7 @@ class BenchmarkReport:
     heldout_repos: list[str]
     baseline_failed_counts: dict[str, int]
     dev_pareto_frontier: list[ParetoPoint]
-    selected_lambda: float
+    selected_lambda: float | None
     promoted_policy_version: str
     promotion_passed: bool
     promotion_reason: str
@@ -71,17 +78,42 @@ class BenchmarkReport:
     heldout_recovery_curves: dict[str, list[dict[str, Any]]]
     paired_comparisons: list[dict[str, Any]]
     policy_weights_summary: dict[str, Any] = field(default_factory=dict)
+    baseline_total_counts: dict[str, int] = field(default_factory=dict)
+    baseline_resolved_counts: dict[str, int] = field(default_factory=dict)
+    evolution_status: str = "completed"
+    heldout_status: str = "completed"
+    total_benchmark_cost_usd: float = 0.0
+    policy_diagnostics: dict[str, Any] = field(default_factory=dict)
+
+
+def _fmt_opt_pct(val: float | None) -> str:
+    return "N/A" if val is None else f"{val:.2%}"
+
+
+def _fmt_opt_usd(val: float | None) -> str:
+    return "N/A" if val is None else f"${val:.6f}"
+
+
+def _fmt_opt_num(val: float | None) -> str:
+    return "N/A" if val is None else f"{val:.1f}"
 
 
 class CrossRepoBenchmarkRunner:
-    """Reproducible 3-stage scientific benchmark pipeline (W5):
+    """Reproducible 3-stage scientific benchmark pipeline (W5 + W5.5 Hardening):
 
     Stage 1 (`train_repos`):   Run B1 -> collect offline Control+Treatment counterfactual records
                                with exact Top-K marginal inclusion probabilities (`EpsilonExplorationSelector`).
     Stage 2 (`dev_repos`):     Sweep `cost_lambda` on disjoint `dev_repos` to build Recovery-Cost Pareto
                                frontier, choose optimal lambda, and enforce `PolicyEvolver.promote_with_gate()`.
-    Stage 3 (`heldout_repos`): Single FROZEN evaluation comparing R0, R1, R2, R3, R4, R5_recovery_budget,
-                               and R5_control_calibrated_lift on identical failed trajectories & hard budget B.
+    Stage 3 (`heldout_repos`): Single FROZEN evaluation comparing R0, R1, R1b (`LastEffectiveWrite`),
+                               R1c (`LastPatcher`), R2, R3, R4, R5_recovery_budget, R5_control_lift,
+                               and R5_no_ips on identical failed trajectories & hard budget B.
+
+    W5.5 Safeguards:
+    - Enforces optional global USD stop-loss (`max_total_cost_usd`) across all runs and forks.
+    - Gracefully handles high-pass-rate live models (zero failures on train, dev, or heldout)
+      reporting N/A instead of fabricating 0.0% recovery rates or promoting without dev evidence.
+    - Reports Dual Metrics (Conditional Recovery@B + End-to-End Resolution) & False Recovery Rate.
     """
 
     def __init__(
@@ -94,11 +126,14 @@ class CrossRepoBenchmarkRunner:
         experiment_id: str = "causalevo_w5_bench",
         max_extra_cost_usd: float = 0.05,
         max_extra_tokens: int = 25_000,
+        max_total_cost_usd: float | None = None,
         top_k: int = 1,
         seed: int = 42,
     ) -> None:
         if mode == "live" and llm_client is None:
             raise ValueError("mode='live' requires an OpenAICompatibleChatClient")
+        if max_total_cost_usd is not None and max_total_cost_usd <= 0.0:
+            raise ValueError(f"max_total_cost_usd must be > 0, got {max_total_cost_usd!r}")
         self.output_dir = Path(output_dir).resolve()
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.mode = mode
@@ -107,6 +142,7 @@ class CrossRepoBenchmarkRunner:
         self.experiment_id = experiment_id
         self.max_extra_cost_usd = max_extra_cost_usd
         self.max_extra_tokens = max_extra_tokens
+        self.max_total_cost_usd = max_total_cost_usd
         self.top_k = top_k
         self.seed = seed
 
@@ -115,11 +151,24 @@ class CrossRepoBenchmarkRunner:
         self.checkpoints = CheckpointManager(
             self.store, self.artifacts, self.output_dir / "branches"
         )
+        per_run_cap = (
+            min(20.0, max_total_cost_usd) if max_total_cost_usd is not None else 20.0
+        )
         self.budget = BudgetLedger(
             self.store,
-            limits=BudgetLimits(max_tokens=500_000, max_cost_usd=20.0, max_steps=100),
+            limits=BudgetLimits(max_tokens=500_000, max_cost_usd=per_run_cap, max_steps=100),
         )
         self.evolver = PolicyEvolver(self.store, min_train_records=4)
+
+    def _check_global_cost_cap(self, context: str) -> None:
+        if self.max_total_cost_usd is None:
+            return
+        spent = self.store.total_spent_usd()
+        if spent >= self.max_total_cost_usd:
+            raise GlobalBudgetStopError(
+                f"Global live cost stop-loss triggered before {context}: "
+                f"spent=${spent:.6f} >= cap=${self.max_total_cost_usd:.6f}"
+            )
 
     def _policy_factories(
         self, task: BenchmarkTask
@@ -147,6 +196,7 @@ class CrossRepoBenchmarkRunner:
             tuple[BenchmarkTask, FailedTaskSpec, DeterministicController, Callable[[Path], bool]]
         ] = []
         for task in split_tasks:
+            self._check_global_cost_cap(f"B1[{task.split}:{task.task_id}]")
             repo_dir, hidden_eval = materialize_task_repo(task, self.output_dir)
             proxy = RoleMCPProxy(repo_dir=repo_dir, store=self.store, artifacts=self.artifacts)
             controller = DeterministicController(
@@ -172,6 +222,8 @@ class CrossRepoBenchmarkRunner:
             )
             if not res.run_record.resolved:
                 ckpts = self.store.list_checkpoints(res.run_record.run_id)
+                if not ckpts:
+                    continue
                 spec = FailedTaskSpec(
                     task_id=task.task_id,
                     repo=task.repo,
@@ -190,6 +242,7 @@ class CrossRepoBenchmarkRunner:
     ) -> list[TaskRecoveryOutcome]:
         outcomes: list[TaskRecoveryOutcome] = []
         for task, spec, controller, hidden_eval in items:
+            self._check_global_cost_cap(f"eval[{ranker.name}:{task.task_id}]")
             suite = RecoveryBaselineSuite(store=self.store, controller=controller)
             exp_f, pat_f, ver_f = self._policy_factories(task)
             out = suite.recover_under_budget(
@@ -214,6 +267,10 @@ class CrossRepoBenchmarkRunner:
         l2_alpha: float = 0.25,
         collect_top_k: int = 5,
     ) -> BenchmarkReport:
+        lambdas = [0.0, 2.0, 10.0] if lambda_grid is None else list(lambda_grid)
+        if not lambdas:
+            raise ValueError("lambda_grid must be non-empty")
+
         train_tasks = [t for t in self.tasks if t.split == "train"]
         dev_tasks = [t for t in self.tasks if t.split == "dev"]
         heldout_tasks = [t for t in self.tasks if t.split == "heldout"]
@@ -230,6 +287,7 @@ class CrossRepoBenchmarkRunner:
         # --- STAGE 1: Train split initial runs + offline Control/Treatment counterfactual collection ---
         train_failed = self._run_initial_split(train_tasks)
         for idx, (task, spec, controller, hidden_eval) in enumerate(train_failed):
+            self._check_global_cost_cap(f"collect_counterfactual[{task.task_id}]")
             suite = RecoveryBaselineSuite(store=self.store, controller=controller)
             exp_f, pat_f, ver_f = self._policy_factories(task)
             suite.collect_counterfactual_data(
@@ -250,156 +308,281 @@ class CrossRepoBenchmarkRunner:
 
         # --- STAGE 2: Dev split lambda Pareto sweep & strict promotion gate ---
         dev_failed = self._run_initial_split(dev_tasks)
-        dev_incumbent_outcomes = self._eval_ranker_on_items(dev_failed, r4_heuristic)
-        dev_inc_map = {o.task_id: o.selected_recovered for o in dev_incumbent_outcomes}
+        valid_train_recs = self.evolver.load_isolated_training_records(
+            train_repos=train_repos,
+            held_out_repos=dev_repos | heldout_repos,
+            experiment_id=self.experiment_id,
+        )
 
-        lambdas = lambda_grid if lambda_grid is not None else [0.0, 2.0, 10.0]
         pareto_points: list[ParetoPoint] = []
-        cand_by_version: dict[str, PolicySnapshot] = {}
+        selected_lambda: float | None = None
+        promotion_passed = False
+        promotion_reason = ""
+        evolution_status = "completed"
+        active_policy: PolicySnapshot = base_policy
+        lift_ablation_pol: PolicySnapshot | None = None
+        no_ips_ablation_pol: PolicySnapshot | None = None
 
-        for lam in lambdas:
-            ver = f"evolved_rec_lam{str(lam).replace('.', '_')}"
-            cand = self.evolver.fit_candidate_policy(
-                policy_version=ver,
+        if len(valid_train_recs) < self.evolver.min_train_records:
+            evolution_status = "skipped_insufficient_train_data"
+            promotion_reason = (
+                f"skipped: only {len(valid_train_recs)} valid train counterfactual records "
+                f"(require >= {self.evolver.min_train_records}; train_failed={len(train_failed)})"
+            )
+        elif not dev_failed:
+            evolution_status = "skipped_zero_dev_failures"
+            promotion_reason = (
+                "skipped: zero dev failures (no validation evidence for lambda selection or promotion gate)"
+            )
+        else:
+            dev_incumbent_outcomes = self._eval_ranker_on_items(dev_failed, r4_heuristic)
+            dev_inc_map = {o.task_id: o.selected_recovered for o in dev_incumbent_outcomes}
+
+            cand_by_version: dict[str, PolicySnapshot] = {}
+            for lam in lambdas:
+                ver = f"evolved_rec_lam{str(lam).replace('.', '_')}"
+                cand = self.evolver.fit_candidate_policy(
+                    policy_version=ver,
+                    train_repos=train_repos,
+                    held_out_repos=dev_repos | heldout_repos,
+                    experiment_id=self.experiment_id,
+                    objective_mode="recovery_budget",
+                    l2_alpha=l2_alpha,
+                    cost_lambda=lam,
+                )
+                cand_by_version[ver] = cand
+                dev_outs = self._eval_ranker_on_items(dev_failed, LinearPolicyRanker(cand))
+                dev_rate = sum(1 for o in dev_outs if o.selected_recovered) / float(len(dev_outs))
+                dev_cost = sum(o.extra_cost_usd for o in dev_outs) / float(len(dev_outs))
+                pareto_points.append(
+                    ParetoPoint(
+                        cost_lambda=lam,
+                        policy_version=ver,
+                        dev_selected_recovery_rate=dev_rate,
+                        dev_mean_extra_cost_usd=round(dev_cost, 8),
+                        dev_outcomes={o.task_id: o.selected_recovered for o in dev_outs},
+                    )
+                )
+
+            # Pick best dev Pareto point: highest dev recovery rate, tie-break lowest mean cost
+            best_pt = max(
+                pareto_points,
+                key=lambda p: (
+                    p.dev_selected_recovery_rate,
+                    -p.dev_mean_extra_cost_usd,
+                    -p.cost_lambda,
+                ),
+            )
+            selected_lambda = best_pt.cost_lambda
+            best_cand = cand_by_version[best_pt.policy_version]
+            evo_res: EvolutionResult = self.evolver.promote_with_gate(
+                best_cand,
+                live_incumbent_outcomes=dev_inc_map,
+                live_candidate_outcomes=best_pt.dev_outcomes,
+                max_allowed_regression=0.0,
+            )
+            promotion_passed = evo_res.promoted
+            promotion_reason = evo_res.reason
+            active_policy = self.store.get_active_policy() or base_policy
+
+            # Fit controlled ablations on exact same train split & selected lambda (NOT promoted)
+            lam_tag = str(selected_lambda).replace(".", "_")
+            lift_ablation_pol = self.evolver.fit_candidate_policy(
+                policy_version=f"ablation_lift_lam{lam_tag}",
+                train_repos=train_repos,
+                held_out_repos=dev_repos | heldout_repos,
+                experiment_id=self.experiment_id,
+                objective_mode="control_calibrated_lift",
+                l2_alpha=l2_alpha,
+                cost_lambda=selected_lambda,
+            )
+            no_ips_ablation_pol = self.evolver.fit_candidate_policy(
+                policy_version=f"ablation_no_ips_lam{lam_tag}",
                 train_repos=train_repos,
                 held_out_repos=dev_repos | heldout_repos,
                 experiment_id=self.experiment_id,
                 objective_mode="recovery_budget",
                 l2_alpha=l2_alpha,
-                cost_lambda=lam,
+                cost_lambda=selected_lambda,
+                use_ips=False,
             )
-            cand_by_version[ver] = cand
-            dev_outs = self._eval_ranker_on_items(dev_failed, LinearPolicyRanker(cand))
-            dev_rate = (
-                sum(1 for o in dev_outs if o.selected_recovered) / float(len(dev_outs))
-                if dev_outs
-                else 0.0
-            )
-            dev_cost = (
-                sum(o.extra_cost_usd for o in dev_outs) / float(len(dev_outs))
-                if dev_outs
-                else 0.0
-            )
-            pareto_points.append(
-                ParetoPoint(
-                    cost_lambda=lam,
-                    policy_version=ver,
-                    dev_selected_recovery_rate=dev_rate,
-                    dev_mean_extra_cost_usd=round(dev_cost, 8),
-                    dev_outcomes={o.task_id: o.selected_recovered for o in dev_outs},
-                )
-            )
-
-        # Pick best dev Pareto point: highest dev recovery rate, tie-break lowest mean cost!
-        best_pt = max(
-            pareto_points,
-            key=lambda p: (p.dev_selected_recovery_rate, -p.dev_mean_extra_cost_usd, -p.cost_lambda),
-        )
-        best_cand = cand_by_version[best_pt.policy_version]
-        evo_res: EvolutionResult = self.evolver.promote_with_gate(
-            best_cand,
-            live_incumbent_outcomes=dev_inc_map,
-            live_candidate_outcomes=best_pt.dev_outcomes,
-            max_allowed_regression=0.0,
-        )
-        active_policy = self.store.get_active_policy() or base_policy
-
-        # Also fit control_calibrated_lift ablation policy on exact same train split (NOT promoted)
-        lift_ablation_pol = self.evolver.fit_candidate_policy(
-            policy_version=f"ablation_lift_lam{str(best_pt.cost_lambda).replace('.', '_')}",
-            train_repos=train_repos,
-            held_out_repos=dev_repos | heldout_repos,
-            experiment_id=self.experiment_id,
-            objective_mode="control_calibrated_lift",
-            l2_alpha=l2_alpha,
-            cost_lambda=best_pt.cost_lambda,
-        )
 
         # --- STAGE 3: SINGLE FROZEN EVALUATION ON UNSEEN HELD-OUT REPOS ---
         heldout_failed = self._run_initial_split(heldout_tasks)
-        outcomes_by_method: dict[str, list[TaskRecoveryOutcome]] = {}
-
-        # R0 Global Retry
-        r0_outs: list[TaskRecoveryOutcome] = []
-        for task, spec, controller, hidden_eval in heldout_failed:
-            suite = RecoveryBaselineSuite(store=self.store, controller=controller)
-            exp_f, pat_f, ver_f = self._policy_factories(task)
-            r0_outs.append(
-                suite.run_r0_global_retry(
-                    spec=spec,
-                    explorer_factory=exp_f,
-                    patcher_factory=pat_f,
-                    verifier_factory=ver_f,
-                    hidden_eval_fn=hidden_eval,
-                    n_retries=1,
-                    max_extra_cost_usd=self.max_extra_cost_usd,
-                    max_extra_tokens=self.max_extra_tokens,
-                )
-            )
-        outcomes_by_method["R0_global_retry"] = r0_outs
-
-        # R1..R5 rankers
-        rankers: list[CandidateRanker] = [
-            LastStepRanker(),
-            RandomRanker(seed=self.seed),
-            LLMJudgeRanker(self._judge_fn(), budget=self.budget),
-            r4_heuristic,
-            LinearPolicyRanker(active_policy, name="R5_evolved_recovery_budget"),
-            LinearPolicyRanker(lift_ablation_pol, name="R5_ablation_control_lift"),
-        ]
-        for rk in rankers:
-            outcomes_by_method[rk.name] = self._eval_ranker_on_items(heldout_failed, rk)
-
-        # Build unified Recovery@B curves & paired statistical comparisons
-        all_costs = [
-            o.extra_cost_usd for outs in outcomes_by_method.values() for o in outs
-        ]
-        max_c = max(all_costs) if all_costs else self.max_extra_cost_usd
-        budget_grid = sorted(
-            {
-                0.0,
-                round(max_c * 0.25, 6),
-                round(max_c * 0.50, 6),
-                round(max_c * 0.75, 6),
-                round(max_c, 6),
-                self.max_extra_cost_usd,
-            }
-        )
+        heldout_total = len(heldout_tasks)
+        heldout_b1_resolved = heldout_total - len(heldout_failed)
 
         method_summary: dict[str, dict[str, Any]] = {}
         curves_json: dict[str, list[dict[str, Any]]] = {}
-        for mname, outs in outcomes_by_method.items():
-            n = max(1, len(outs))
-            sel_rate = sum(1 for o in outs if o.selected_recovered) / float(n)
-            ora_rate = sum(1 for o in outs if o.oracle_recovered) / float(n)
-            mean_usd = sum(o.extra_cost_usd for o in outs) / float(n)
-            mean_tok = sum(o.extra_tokens for o in outs) / float(n)
-            method_summary[mname] = {
-                "n_failed_tasks": len(outs),
-                "selected_recovery_rate": round(sel_rate, 4),
-                "oracle_recovery_rate": round(ora_rate, 4),
-                "mean_extra_cost_usd": round(mean_usd, 8),
-                "mean_extra_tokens": round(mean_tok, 1),
-                "per_task_selected": {o.task_id: o.selected_recovered for o in outs},
-            }
-            pts: list[RecoveryCurvePoint] = compute_recovery_curve(outs, budget_grid)
-            curves_json[mname] = [asdict(p) for p in pts]
-
-        r5_map = {o.task_id: o.selected_recovered for o in outcomes_by_method["R5_evolved_recovery_budget"]}
         comparisons: list[dict[str, Any]] = []
-        for baseline_name in [
-            "R0_global_retry",
-            "R1_last_step",
-            "R2_random",
-            "R3_llm_judge",
-            "R4_dependency_graph_heuristic",
-            "R5_ablation_control_lift",
-        ]:
-            b_map = {o.task_id: o.selected_recovered for o in outcomes_by_method[baseline_name]}
-            rep: PairedComparisonReport = paired_comparison(
-                "R5_evolved_recovery_budget", r5_map, baseline_name, b_map, seed=self.seed
+
+        if not heldout_failed:
+            heldout_status = "skipped_no_failures"
+            method_names = [
+                "R0_global_retry",
+                "R1_last_step",
+                "R1b_last_effective_write",
+                "R1c_last_patcher",
+                "R2_random",
+                "R3_llm_judge",
+                "R4_dependency_graph_heuristic",
+                "R5_evolved_recovery_budget",
+            ]
+            if lift_ablation_pol is not None:
+                method_names.append("R5_ablation_control_lift")
+            if no_ips_ablation_pol is not None:
+                method_names.append("R5_ablation_no_ips")
+            e2e = compute_end_to_end_resolution(
+                total_tasks=heldout_total,
+                b1_resolved=heldout_b1_resolved,
+                recovery_outcomes=[],
             )
-            comparisons.append(asdict(rep))
+            for mname in method_names:
+                method_summary[mname] = {
+                    "n_total_tasks": heldout_total,
+                    "n_b1_resolved": heldout_b1_resolved,
+                    "n_failed_tasks": 0,
+                    "selected_recovery_rate": None,
+                    "oracle_recovery_rate": None,
+                    "end_to_end_resolution_rate": e2e.end_to_end_resolution_rate,
+                    "n_public_selected": 0,
+                    "n_false_recoveries": 0,
+                    "false_recovery_rate": None,
+                    "mean_extra_cost_usd": None,
+                    "mean_extra_tokens": None,
+                    "per_task_selected": {},
+                    "status": "skipped_no_failures",
+                }
+        else:
+            heldout_status = "completed"
+            outcomes_by_method: dict[str, list[TaskRecoveryOutcome]] = {}
+
+            # R0 Global Retry
+            r0_outs: list[TaskRecoveryOutcome] = []
+            for task, spec, controller, hidden_eval in heldout_failed:
+                self._check_global_cost_cap(f"eval[R0_global_retry:{task.task_id}]")
+                suite = RecoveryBaselineSuite(store=self.store, controller=controller)
+                exp_f, pat_f, ver_f = self._policy_factories(task)
+                r0_outs.append(
+                    suite.run_r0_global_retry(
+                        spec=spec,
+                        explorer_factory=exp_f,
+                        patcher_factory=pat_f,
+                        verifier_factory=ver_f,
+                        hidden_eval_fn=hidden_eval,
+                        n_retries=1,
+                        max_extra_cost_usd=self.max_extra_cost_usd,
+                        max_extra_tokens=self.max_extra_tokens,
+                    )
+                )
+            outcomes_by_method["R0_global_retry"] = r0_outs
+
+            # R1, R1b, R1c, R2, R3, R4, R5 + controlled ablations
+            rankers: list[CandidateRanker] = [
+                LastStepRanker(),
+                LastEffectiveWriteRanker(),
+                LastPatcherRanker(),
+                RandomRanker(seed=self.seed),
+                LLMJudgeRanker(self._judge_fn(), budget=self.budget),
+                r4_heuristic,
+                LinearPolicyRanker(active_policy, name="R5_evolved_recovery_budget"),
+            ]
+            if lift_ablation_pol is not None:
+                rankers.append(
+                    LinearPolicyRanker(lift_ablation_pol, name="R5_ablation_control_lift")
+                )
+            if no_ips_ablation_pol is not None:
+                rankers.append(
+                    LinearPolicyRanker(no_ips_ablation_pol, name="R5_ablation_no_ips")
+                )
+            for rk in rankers:
+                outcomes_by_method[rk.name] = self._eval_ranker_on_items(heldout_failed, rk)
+
+            all_costs = [
+                o.extra_cost_usd for outs in outcomes_by_method.values() for o in outs
+            ]
+            max_c = max(all_costs) if all_costs else self.max_extra_cost_usd
+            budget_grid = sorted(
+                {
+                    0.0,
+                    round(max_c * 0.25, 6),
+                    round(max_c * 0.50, 6),
+                    round(max_c * 0.75, 6),
+                    round(max_c, 6),
+                    self.max_extra_cost_usd,
+                }
+            )
+
+            for mname, outs in outcomes_by_method.items():
+                n = len(outs)
+                sel_rate = sum(1 for o in outs if o.selected_recovered) / float(n)
+                ora_rate = sum(1 for o in outs if o.oracle_recovered) / float(n)
+                mean_usd = sum(o.extra_cost_usd for o in outs) / float(n)
+                mean_tok = sum(o.extra_tokens for o in outs) / float(n)
+                e2e = compute_end_to_end_resolution(
+                    total_tasks=heldout_total,
+                    b1_resolved=heldout_b1_resolved,
+                    recovery_outcomes=outs,
+                )
+                fr = compute_false_recovery_rate(outs)
+                method_summary[mname] = {
+                    "n_total_tasks": heldout_total,
+                    "n_b1_resolved": heldout_b1_resolved,
+                    "n_failed_tasks": n,
+                    "selected_recovery_rate": round(sel_rate, 4),
+                    "oracle_recovery_rate": round(ora_rate, 4),
+                    "end_to_end_resolution_rate": e2e.end_to_end_resolution_rate,
+                    "n_public_selected": fr.n_public_selected,
+                    "n_false_recoveries": fr.n_false_recoveries,
+                    "false_recovery_rate": fr.false_recovery_rate,
+                    "mean_extra_cost_usd": round(mean_usd, 8),
+                    "mean_extra_tokens": round(mean_tok, 1),
+                    "per_task_selected": {o.task_id: o.selected_recovered for o in outs},
+                    "status": "completed",
+                }
+                pts: list[RecoveryCurvePoint] = compute_recovery_curve(outs, budget_grid)
+                curves_json[mname] = [asdict(p) for p in pts]
+
+            r5_map = {
+                o.task_id: o.selected_recovered
+                for o in outcomes_by_method["R5_evolved_recovery_budget"]
+            }
+            for baseline_name in [
+                "R0_global_retry",
+                "R1_last_step",
+                "R1b_last_effective_write",
+                "R1c_last_patcher",
+                "R2_random",
+                "R3_llm_judge",
+                "R4_dependency_graph_heuristic",
+                "R5_ablation_control_lift",
+                "R5_ablation_no_ips",
+            ]:
+                if baseline_name not in outcomes_by_method:
+                    continue
+                b_map = {o.task_id: o.selected_recovered for o in outcomes_by_method[baseline_name]}
+                rep: PairedComparisonReport = paired_comparison(
+                    "R5_evolved_recovery_budget", r5_map, baseline_name, b_map, seed=self.seed
+                )
+                comparisons.append(asdict(rep))
+
+        policy_diagnostics = {
+            k: active_policy.metrics.get(k)
+            for k in (
+                "n_train_records",
+                "n_train_tasks",
+                "n_train_repos",
+                "use_ips",
+                "effective_sample_size",
+                "ess_before_clip",
+                "ips_clip_fraction",
+                "propensity_min",
+                "control_effective_sample_size",
+                "treatment_logloss",
+                "cost_rmse_usd",
+            )
+            if k in active_policy.metrics
+        }
 
         report = BenchmarkReport(
             mode=self.mode,
@@ -407,20 +590,34 @@ class CrossRepoBenchmarkRunner:
             train_repos=sorted(train_repos),
             dev_repos=sorted(dev_repos),
             heldout_repos=sorted(heldout_repos),
+            baseline_total_counts={
+                "train": len(train_tasks),
+                "dev": len(dev_tasks),
+                "heldout": len(heldout_tasks),
+            },
+            baseline_resolved_counts={
+                "train": len(train_tasks) - len(train_failed),
+                "dev": len(dev_tasks) - len(dev_failed),
+                "heldout": heldout_b1_resolved,
+            },
             baseline_failed_counts={
                 "train": len(train_failed),
                 "dev": len(dev_failed),
                 "heldout": len(heldout_failed),
             },
             dev_pareto_frontier=pareto_points,
-            selected_lambda=best_pt.cost_lambda,
+            selected_lambda=selected_lambda,
             promoted_policy_version=active_policy.policy_version,
-            promotion_passed=evo_res.promoted,
-            promotion_reason=evo_res.reason,
+            promotion_passed=promotion_passed,
+            promotion_reason=promotion_reason,
+            evolution_status=evolution_status,
+            heldout_status=heldout_status,
+            total_benchmark_cost_usd=round(self.store.total_spent_usd(), 8),
             heldout_method_summary=method_summary,
             heldout_recovery_curves=curves_json,
             paired_comparisons=comparisons,
             policy_weights_summary=dict(active_policy.metrics.get("treatment_weights", {})),
+            policy_diagnostics=policy_diagnostics,
         )
         self._write_reports(report)
         return report
@@ -432,41 +629,48 @@ class CrossRepoBenchmarkRunner:
         )
 
         lines = [
-            f"# CausalEvo W5 Cross-Repo Benchmark Report (`{report.experiment_id}`)",
+            f"# CausalEvo Cross-Repo Benchmark Report (`{report.experiment_id}`)",
             "",
             f"- **Mode**: `{report.mode}`",
-            f"- **Train Repos**: `{report.train_repos}` (failed tasks: {report.baseline_failed_counts['train']})",
-            f"- **Dev Repos**: `{report.dev_repos}` (failed tasks: {report.baseline_failed_counts['dev']})",
-            f"- **Held-Out Repos (Unseen)**: `{report.heldout_repos}` (failed tasks: {report.baseline_failed_counts['heldout']})",
+            f"- **Train Repos**: `{report.train_repos}` (failed/total: {report.baseline_failed_counts['train']}/{report.baseline_total_counts['train']})",
+            f"- **Dev Repos**: `{report.dev_repos}` (failed/total: {report.baseline_failed_counts['dev']}/{report.baseline_total_counts['dev']})",
+            f"- **Held-Out Repos (Unseen)**: `{report.heldout_repos}` (failed/total: {report.baseline_failed_counts['heldout']}/{report.baseline_total_counts['heldout']})",
+            f"- **Evolution Status**: `{report.evolution_status}` | **Held-Out Status**: `{report.heldout_status}`",
             f"- **Promoted Policy**: `{report.promoted_policy_version}` (`promoted={report.promotion_passed}`, `lambda={report.selected_lambda}`)",
             f"- **Gate Reason**: `{report.promotion_reason}`",
+            f"- **Total Benchmark Spend**: `${report.total_benchmark_cost_usd:.6f}`",
             "",
             "## Held-Out Recovery Results (Fixed Extra Budget)",
             "",
-            "| Method | Selected Recovery | Oracle Recovery | Mean Extra Cost (USD) | Mean Extra Tokens |",
-            "|---|---:|---:|---:|---:|",
+            "| Method | Cond. Recovery | Oracle Recovery | End-to-End Solve | False Recovery | Mean Extra Cost (USD) | Mean Extra Tokens |",
+            "|---|---:|---:|---:|---:|---:|---:|",
         ]
         for mname, info in report.heldout_method_summary.items():
             lines.append(
-                f"| `{mname}` | {info['selected_recovery_rate']:.2%} | {info['oracle_recovery_rate']:.2%} "
-                f"| ${info['mean_extra_cost_usd']:.6f} | {info['mean_extra_tokens']:.1f} |"
+                f"| `{mname}` | {_fmt_opt_pct(info['selected_recovery_rate'])} "
+                f"| {_fmt_opt_pct(info['oracle_recovery_rate'])} "
+                f"| {_fmt_opt_pct(info['end_to_end_resolution_rate'])} "
+                f"| {_fmt_opt_pct(info['false_recovery_rate'])} "
+                f"| {_fmt_opt_usd(info['mean_extra_cost_usd'])} "
+                f"| {_fmt_opt_num(info['mean_extra_tokens'])} |"
             )
 
-        lines.extend(
-            [
-                "",
-                "## Paired Comparisons (`R5_evolved_recovery_budget` vs Baselines)",
-                "",
-                "| Baseline | n | R5 Wins | Base Wins | Delta | Exact McNemar p | Bootstrap 95% CI |",
-                "|---|---:|---:|---:|---:|---:|---|",
-            ]
-        )
-        for cmp in report.paired_comparisons:
-            lines.append(
-                f"| `{cmp['method_b']}` | {cmp['n_paired']} | {cmp['a_wins']} | {cmp['b_wins']} "
-                f"| {cmp['effect_delta']:+.2%} | {cmp['mcnemar_exact_p']:.4f} "
-                f"| [{cmp['bootstrap_ci95_low']:+.2%}, {cmp['bootstrap_ci95_high']:+.2%}] |"
+        if report.paired_comparisons:
+            lines.extend(
+                [
+                    "",
+                    "## Paired Comparisons (`R5_evolved_recovery_budget` vs Baselines)",
+                    "",
+                    "| Baseline | n | R5 Wins | Base Wins | Delta | Exact McNemar p | Bootstrap 95% CI |",
+                    "|---|---:|---:|---:|---:|---:|---|",
+                ]
             )
+            for cmp in report.paired_comparisons:
+                lines.append(
+                    f"| `{cmp['method_b']}` | {cmp['n_paired']} | {cmp['a_wins']} | {cmp['b_wins']} "
+                    f"| {cmp['effect_delta']:+.2%} | {cmp['mcnemar_exact_p']:.4f} "
+                    f"| [{cmp['bootstrap_ci95_low']:+.2%}, {cmp['bootstrap_ci95_high']:+.2%}] |"
+                )
 
         (self.output_dir / "benchmark_summary.md").write_text(
             "\n".join(lines) + "\n", encoding="utf-8"

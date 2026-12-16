@@ -521,8 +521,10 @@ class PolicyEvolver:
         *,
         trial_counts: list[int] | None = None,
         trial_weighting: Literal["candidate_balanced", "binomial_likelihood"] = "candidate_balanced",
+        use_ips: bool = True,
     ) -> SampleWeightDiagnostics:
-        """Compute clipped self-normalized IPS with STRICT within-(repo, task_id) cluster normalization.
+        """Compute clipped self-normalized IPS (or uniform No-IPS ablation) with strict
+        within-(repo, task_id) cluster normalization.
 
         W4.5 Codex A3 Fix:
         When `balance_by_task=True`, normalizes weights WITHIN each `(repo, task_id)` cluster so
@@ -546,12 +548,16 @@ class PolicyEvolver:
                 )
             pi_clamped = min(1.0, pi)
             min_pi = min(min_pi, pi_clamped)
-            raw = 1.0 / max(pi_clamped, self.min_propensity)
-            if raw > self.max_ips_weight:
-                clipped_count += 1
-                cip = self.max_ips_weight
+            if use_ips:
+                raw = 1.0 / max(pi_clamped, self.min_propensity)
+                if raw > self.max_ips_weight:
+                    clipped_count += 1
+                    cip = self.max_ips_weight
+                else:
+                    cip = raw
             else:
-                cip = raw
+                raw = 1.0
+                cip = 1.0
 
             if trial_weighting == "binomial_likelihood" and trial_counts is not None:
                 tc = max(1, int(trial_counts[idx]))
@@ -642,6 +648,7 @@ class PolicyEvolver:
         cost_lambda: float = 0.0,
         parent_version: str | None = None,
         trial_weighting: Literal["candidate_balanced", "binomial_likelihood"] = "candidate_balanced",
+        use_ips: bool = True,
     ) -> PolicySnapshot:
         """Fit a new regularized multi-head PolicySnapshot from isolated offline training records."""
         if not policy_version.strip():
@@ -695,7 +702,10 @@ class PolicyEvolver:
             raise ValueError("Training records contain invalid (negative or non-finite) cost values")
 
         trt_w_diag = self.compute_sample_weights_detailed(
-            records, trial_counts=trt_trial_counts, trial_weighting=trial_weighting
+            records,
+            trial_counts=trt_trial_counts,
+            trial_weighting=trial_weighting,
+            use_ips=use_ips,
         )
 
         # 1. Fit Treatment probability head p_T(x)
@@ -726,7 +736,10 @@ class PolicyEvolver:
                 for r in ctrl_recs
             ]
             ctrl_w_diag = self.compute_sample_weights_detailed(
-                ctrl_recs, trial_counts=ctrl_trial_counts, trial_weighting=trial_weighting
+                ctrl_recs,
+                trial_counts=ctrl_trial_counts,
+                trial_weighting=trial_weighting,
+                use_ips=use_ips,
             )
             ctrl_fit = fit_weighted_logistic_l2_detailed(
                 x_ctrl, y_ctrl, ctrl_w_diag.weights, l2_alpha=l2_alpha
@@ -777,6 +790,7 @@ class PolicyEvolver:
                 "n_train_tasks": len(used_tasks),
                 "n_train_repos": len(used_repos),
                 "trial_weighting": trial_weighting,
+                "use_ips": use_ips,
                 "effective_sample_size": round(trt_w_diag.ess_after_clip, 4),
                 "ess_before_clip": round(trt_w_diag.ess_before_clip, 4),
                 "ips_clip_fraction": round(trt_w_diag.ips_clip_fraction, 4),

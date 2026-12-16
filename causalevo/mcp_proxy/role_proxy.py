@@ -143,7 +143,7 @@ class RoleMCPProxy:
             res = await client.list_tools()
             catalog: list[dict[str, Any]] = []
             for t in res.tools:
-                schema = getattr(t, "inputSchema", None) or {}
+                schema = getattr(t, "input_schema", None) or getattr(t, "inputSchema", None) or {}
                 props = list((schema.get("properties") or {}).keys())
                 catalog.append(
                     {
@@ -167,6 +167,91 @@ class RoleMCPProxy:
         allowed = self.role_allowlist.get(role, set())
         return [t for t in self._tool_catalog_cache if t["name"] in allowed]
 
+    def _get_tool_schema(self, tool_name: str) -> dict[str, Any] | None:
+        if self._tool_catalog_cache is None:
+            self._tool_catalog_cache = _run_coro_sync(self._async_discover_tools)
+        for t in self._tool_catalog_cache:
+            if t["name"] == tool_name:
+                schema = t.get("input_schema")
+                return schema if isinstance(schema, dict) else None
+        return None
+
+    @staticmethod
+    def _matches_json_type(val: Any, expected: Any) -> bool:
+        if expected is None:
+            return True
+        if isinstance(expected, list):
+            return any(RoleMCPProxy._matches_json_type(val, t) for t in expected)
+        if expected == "string":
+            return isinstance(val, str)
+        if expected == "integer":
+            return type(val) is int
+        if expected == "number":
+            return type(val) in (int, float)
+        if expected == "boolean":
+            return type(val) is bool
+        if expected == "array":
+            return isinstance(val, list)
+        if expected == "object":
+            return isinstance(val, dict)
+        if expected == "null":
+            return val is None
+        return True
+
+    def _validate_arguments_against_schema(
+        self, tool_name: str, arguments: Any
+    ) -> str | None:
+        """Validate tool_args against the live MCP server inputSchema (single source of truth).
+
+        Returns a structured JSON error string on mismatch so LLMs can self-correct without
+        mutating files or wasting tool execution, or None when valid.
+        """
+        if not isinstance(arguments, dict):
+            return json.dumps(
+                {
+                    "error": "INVALID_TOOL_ARGUMENTS",
+                    "tool_name": tool_name,
+                    "detail": f"tool_args must be a JSON object, got {type(arguments).__name__}",
+                },
+                ensure_ascii=False,
+            )
+        schema = self._get_tool_schema(tool_name)
+        if not schema:
+            return None
+        props = schema.get("properties") or {}
+        required = list(schema.get("required") or [])
+        missing = [k for k in required if k not in arguments]
+        unexpected = [k for k in arguments.keys() if k not in props]
+        type_errors: list[str] = []
+        for k, v in arguments.items():
+            if k not in props:
+                continue
+            pspec = props[k] if isinstance(props[k], dict) else {}
+            if "type" in pspec and not self._matches_json_type(v, pspec["type"]):
+                type_errors.append(
+                    f"{k}: expected {pspec['type']}, got {type(v).__name__}"
+                )
+            elif "anyOf" in pspec and isinstance(pspec["anyOf"], list):
+                any_types = [sub.get("type") for sub in pspec["anyOf"] if isinstance(sub, dict) and "type" in sub]
+                if any_types and not self._matches_json_type(v, any_types):
+                    type_errors.append(
+                        f"{k}: expected one of {any_types}, got {type(v).__name__}"
+                    )
+        if missing or unexpected or type_errors:
+            return json.dumps(
+                {
+                    "error": "INVALID_TOOL_ARGUMENTS",
+                    "tool_name": tool_name,
+                    "missing": missing,
+                    "unexpected": unexpected,
+                    "type_errors": type_errors,
+                    "expected_properties": sorted(props.keys()),
+                    "required": required,
+                },
+                ensure_ascii=False,
+            )
+        return None
+
     def _validate_policy(
         self,
         *,
@@ -181,6 +266,9 @@ class RoleMCPProxy:
             return f"Unknown role: {role!r}"
         if tool_name not in allowed:
             return f"Role {role!r} is NOT permitted to call tool {tool_name!r}"
+
+        if not isinstance(arguments, dict):
+            return None
 
         if tool_name == "read_artifact":
             sha = str(arguments.get("sha256", "")).strip()
@@ -562,11 +650,31 @@ class RoleMCPProxy:
                 step_idx=step_idx,
                 role=role,
                 tool_name=tool_name,
-                arguments=arguments,
+                arguments=arguments if isinstance(arguments, dict) else {},
                 raw_output=f"[MCP ACCESS DENIED] {denial}",
                 allowed=False,
                 succeeded=False,
                 error_msg=denial,
+                dur_ms=dur_ms,
+            )
+
+        if self._tool_catalog_cache is None:
+            self._tool_catalog_cache = await self._async_discover_tools()
+        schema_err = self._validate_arguments_against_schema(tool_name, arguments)
+        if schema_err is not None:
+            dur_ms = round((time.perf_counter() - t0) * 1000.0, 2)
+            return self._finalize_call(
+                run_id=run_id,
+                root_run_id=rr,
+                branch_id=branch_id,
+                step_idx=step_idx,
+                role=role,
+                tool_name=tool_name,
+                arguments=arguments if isinstance(arguments, dict) else {},
+                raw_output=schema_err,
+                allowed=True,
+                succeeded=False,
+                error_msg=schema_err,
                 dur_ms=dur_ms,
             )
 

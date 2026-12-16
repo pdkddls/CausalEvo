@@ -685,6 +685,14 @@ class SQLiteStore:
                 ).fetchall()
             return [ToolAccessEdge.model_validate_json(r["payload_json"]) for r in rows]
 
+    def total_spent_usd(self) -> float:
+        """Return total cumulative USD recorded across ALL runs and branches in this database."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT COALESCE(SUM(model_cost_usd), 0.0) AS total_usd FROM budget_ledger"
+            ).fetchone()
+            return float(row["total_usd"]) if row is not None else 0.0
+
     # --- Reproducible JSONL Export ---
     def export_table_jsonl(self, table: str, out_path: str | Path) -> int:
         if table not in self.VALID_TABLES:

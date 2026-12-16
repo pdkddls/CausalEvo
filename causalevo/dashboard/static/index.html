@@ -271,13 +271,18 @@ async function loadBenchmark() {
   const box = document.getElementById("bench-content");
   try {
     const rep = await api("/api/benchmark");
+    const fmtPct = v => (v === null || v === undefined) ? "N/A" : `${(v*100).toFixed(1)}%`;
+    const fmtUsd = v => (v === null || v === undefined) ? "N/A" : `$${v.toFixed(6)}`;
+    const fmtTok = v => (v === null || v === undefined) ? "N/A" : v.toFixed(1);
     const mRows = Object.entries(rep.heldout_method_summary).map(([m, info]) => `
       <tr>
         <td class="mono"><strong>${m}</strong></td>
-        <td><strong>${(info.selected_recovery_rate*100).toFixed(1)}%</strong></td>
-        <td>${(info.oracle_recovery_rate*100).toFixed(1)}%</td>
-        <td class="mono">$${info.mean_extra_cost_usd.toFixed(6)}</td>
-        <td class="mono">${info.mean_extra_tokens.toFixed(1)}</td>
+        <td><strong>${fmtPct(info.selected_recovery_rate)}</strong></td>
+        <td>${fmtPct(info.oracle_recovery_rate)}</td>
+        <td>${fmtPct(info.end_to_end_resolution_rate)}</td>
+        <td>${fmtPct(info.false_recovery_rate)}</td>
+        <td class="mono">${fmtUsd(info.mean_extra_cost_usd)}</td>
+        <td class="mono">${fmtTok(info.mean_extra_tokens)}</td>
       </tr>`).join("");
 
     const cRows = rep.paired_comparisons.map(c => `
@@ -295,8 +300,8 @@ async function loadBenchmark() {
       <tr>
         <td class="mono">&lambda;=${p.cost_lambda}</td>
         <td class="mono">${p.policy_version}</td>
-        <td>${(p.dev_selected_recovery_rate*100).toFixed(1)}%</td>
-        <td class="mono">$${p.dev_mean_extra_cost_usd.toFixed(6)}</td>
+        <td>${fmtPct(p.dev_selected_recovery_rate)}</td>
+        <td class="mono">${fmtUsd(p.dev_mean_extra_cost_usd)}</td>
       </tr>`).join("");
 
     box.innerHTML = `
@@ -317,7 +322,7 @@ async function loadBenchmark() {
         </div>
       </div>
       <h3 style="margin-top:20px;">Held-Out Method Summary (Fixed Extra Budget)</h3>
-      <table><thead><tr><th>Method</th><th>Selected Recovery</th><th>Oracle Recovery</th><th>Mean Extra USD</th><th>Mean Tokens</th></tr></thead><tbody>${mRows}</tbody></table>
+      <table><thead><tr><th>Method</th><th>Cond. Recovery</th><th>Oracle Recovery</th><th>End-to-End</th><th>False Rec.</th><th>Mean Extra USD</th><th>Mean Tokens</th></tr></thead><tbody>${mRows}</tbody></table>
       <h3 style="margin-top:20px;">Paired Comparisons (R5_evolved_recovery_budget vs Baselines)</h3>
       <table><thead><tr><th>Baseline</th><th>n</th><th>R5 Wins</th><th>Base Wins</th><th>Delta</th><th>Exact McNemar p</th><th>Bootstrap 95% CI</th></tr></thead><tbody>${cRows}</tbody></table>
     `;

@@ -93,7 +93,7 @@ causalevo/
 scripts/
 ├── run_benchmark.py               # CLI for simulated benchmark, live benchmark, or --live-smoke
 └── run_dashboard.py               # CLI to launch interactive dashboard on http://127.0.0.1:8765
-tests/                             # 31 automated tests (W1-W6 + 2 rounds of Codex hardening gates)
+tests/                             # 37 automated tests (W1-W6 + W5.5 live-pilot & strong-baseline gates)
 ```
 
 ---
@@ -107,7 +107,7 @@ python -m venv .venv
 .\.venv\Scripts\pip.exe install -e ".[dev]"
 ```
 
-### 2. Run Automated Verification Suite (31 Tests)
+### 2. Run Automated Verification Suite (37 Tests)
 
 ```powershell
 .\.venv\Scripts\pytest -v
@@ -139,15 +139,20 @@ python -m venv .venv
 
 ### 4. Run Live LLM Pilot (DeepSeek / OpenAI / Qwen / OpenRouter)
 
-Copy `.env.example` to `.env`, set `CAUSALEVO_MODEL` and `DEEPSEEK_API_KEY` (or `OPENAI_API_KEY` + `OPENAI_BASE_URL`), then run:
+Copy `.env.example` to `.env`, set `CAUSALEVO_MODEL` and the **matching provider-bound key** (`DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY` — cross-provider key fallback is strictly blocked), then follow the 3-level live pilot ladder:
 
 ```powershell
-# Single-task live LLM smoke run
-.\.venv\Scripts\python.exe scripts\run_benchmark.py --live-smoke --env-file .env --output-dir .causalevo_data/live_smoke
+# Level 1 (~20 tokens): verify auth, wire model, JSON protocol & usage reporting
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --live-preflight --env-file .env
 
-# Full 3-split live LLM cross-repo benchmark
-.\.venv\Scripts\python.exe scripts\run_benchmark.py --mode live --env-file .env --output-dir .causalevo_data/live_bench
+# Level 2 (1 task, isolated run dir, hard $0.50 cap): verify real 3-role MCP execution & hidden eval
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --live-smoke --env-file .env --output-dir .causalevo_data/live_smoke --max-total-cost-usd 0.50
+
+# Level 3 (full 3-split live cross-repo pilot with global USD stop-loss & dual metrics)
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --mode live --env-file .env --output-dir .causalevo_data/live_bench --max-total-cost-usd 1.00
 ```
+
+> **Live-Pilot Safeguards**: `RoleContextCompiler` injects exact MCP v2 JSON parameter schemas (`path`, `old_text`, `new_text`, `target`, `extra_args`) into every role prompt; `RoleMCPProxy` validates arguments against live MCP schemas before execution; `CrossRepoBenchmarkRunner` reports **Dual Metrics** (Conditional `Recovery@B` marked `N/A` when 0 failures + End-to-End Resolution), **`False Recovery Rate`** ($P(\text{Hidden Fail}\mid\text{Public Pass})$), and strong baselines (`R1b_last_effective_write`, `R1c_last_patcher`, `R5_ablation_no_ips`).
 
 ### 5. Launch the Interactive Dashboard
 

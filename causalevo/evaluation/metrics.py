@@ -77,6 +77,81 @@ class PairedComparisonReport:
     bootstrap_ci95_high: float
 
 
+@dataclass(frozen=True)
+class FalseRecoverySummary:
+    """Measures premature online stop rate: P(Hidden Fail | Public Verifier Pass)."""
+
+    n_total: int
+    n_public_selected: int
+    n_false_recoveries: int
+    false_recovery_rate: float | None  # None (N/A) when n_public_selected == 0
+
+
+@dataclass(frozen=True)
+class EndToEndResolutionSummary:
+    """Dual evaluation view separating conditional Recovery@B from End-to-End task resolution."""
+
+    total_tasks: int
+    b1_resolved: int
+    b1_failed: int
+    recovered_from_failed: int
+    end_to_end_resolved: int
+    b1_resolution_rate: float | None
+    conditional_recovery_rate: float | None  # None (N/A) when b1_failed == 0
+    end_to_end_resolution_rate: float | None
+
+
+def compute_false_recovery_rate(outcomes: list[TaskRecoveryOutcome]) -> FalseRecoverySummary:
+    """Compute False Recovery Rate = P(Hidden Fail | Public Pass) over recovery outcomes."""
+    n_pub = 0
+    n_false = 0
+    for o in outcomes:
+        pub_selected = (
+            any(a.selected for a in o.attempts)
+            if o.attempts
+            else (o.termination_reason == "public_selected" or o.selected_recovered)
+        )
+        if pub_selected:
+            n_pub += 1
+            if not o.selected_recovered:
+                n_false += 1
+    rate = (n_false / float(n_pub)) if n_pub > 0 else None
+    return FalseRecoverySummary(
+        n_total=len(outcomes),
+        n_public_selected=n_pub,
+        n_false_recoveries=n_false,
+        false_recovery_rate=round(rate, 4) if rate is not None else None,
+    )
+
+
+def compute_end_to_end_resolution(
+    *,
+    total_tasks: int,
+    b1_resolved: int,
+    recovery_outcomes: list[TaskRecoveryOutcome],
+) -> EndToEndResolutionSummary:
+    """Compute both conditional Recovery@B (N/A when 0 failures) and End-to-End Resolution."""
+    if total_tasks < 0 or b1_resolved < 0 or b1_resolved > total_tasks:
+        raise ValueError(f"Invalid task counts: total_tasks={total_tasks}, b1_resolved={b1_resolved}")
+    b1_failed = total_tasks - b1_resolved
+    if len(recovery_outcomes) != b1_failed:
+        raise ValueError(
+            f"Mismatch between b1_failed ({b1_failed}) and len(recovery_outcomes) ({len(recovery_outcomes)})"
+        )
+    rec = sum(1 for o in recovery_outcomes if o.selected_recovered)
+    e2e = b1_resolved + rec
+    return EndToEndResolutionSummary(
+        total_tasks=total_tasks,
+        b1_resolved=b1_resolved,
+        b1_failed=b1_failed,
+        recovered_from_failed=rec,
+        end_to_end_resolved=e2e,
+        b1_resolution_rate=round(b1_resolved / float(total_tasks), 4) if total_tasks > 0 else None,
+        conditional_recovery_rate=round(rec / float(b1_failed), 4) if b1_failed > 0 else None,
+        end_to_end_resolution_rate=round(e2e / float(total_tasks), 4) if total_tasks > 0 else None,
+    )
+
+
 def compute_ranking_metrics(
     ranked_step_id_lists: list[list[str]],
     ground_truth_step_ids: list[str],

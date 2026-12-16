@@ -261,6 +261,70 @@ class LastStepRanker:
         ]
 
 
+class LastEffectiveWriteRanker:
+    """R1b strong simple baseline: prioritize most recent effective file write, then reverse chronological."""
+
+    name = "R1b_last_effective_write"
+    policy_version = "baseline_last_effective_write"
+
+    def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
+        feat_map = graph.extract_features()
+        intervenable = graph.intervenable_nodes()
+        writes = [n for n in reversed(intervenable) if n.written_files]
+        others = [n for n in reversed(intervenable) if not n.written_files]
+        ordered = writes + others
+        total = max(1, len(ordered))
+        return [
+            RankedCandidate(
+                step_id=n.step_id,
+                step_idx=n.step_idx,
+                checkpoint_id=str(n.checkpoint_id),
+                role=n.role,
+                score=float(total - pos) / float(total),
+                propensity=1.0,
+                step_conditional_propensity=1.0,
+                marginal_inclusion_prob=1.0,
+                features=dict(feat_map.get(n.step_id, {})),
+                rationale=(
+                    f"effective write ({sorted(n.written_files)})"
+                    if n.written_files
+                    else "fallback reverse chronological"
+                ),
+            )
+            for pos, n in enumerate(ordered)
+        ]
+
+
+class LastPatcherRanker:
+    """R1c strong simple baseline: prioritize most recent Patcher checkpoint, then reverse chronological."""
+
+    name = "R1c_last_patcher"
+    policy_version = "baseline_last_patcher"
+
+    def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
+        feat_map = graph.extract_features()
+        intervenable = graph.intervenable_nodes()
+        patcher_nodes = [n for n in reversed(intervenable) if n.role == "patcher"]
+        others = [n for n in reversed(intervenable) if n.role != "patcher"]
+        ordered = patcher_nodes + others
+        total = max(1, len(ordered))
+        return [
+            RankedCandidate(
+                step_id=n.step_id,
+                step_idx=n.step_idx,
+                checkpoint_id=str(n.checkpoint_id),
+                role=n.role,
+                score=float(total - pos) / float(total),
+                propensity=1.0,
+                step_conditional_propensity=1.0,
+                marginal_inclusion_prob=1.0,
+                features=dict(feat_map.get(n.step_id, {})),
+                rationale="last patcher checkpoint" if n.role == "patcher" else "fallback reverse chronological",
+            )
+            for pos, n in enumerate(ordered)
+        ]
+
+
 class RandomRanker:
     """R2 baseline: deterministic seeded uniform permutation over intervenable candidates."""
 
@@ -300,6 +364,7 @@ class RandomRanker:
 class JudgeCallOutput:
     ranked_step_ids: list[str]
     input_tokens: int = 0
+    cached_input_tokens: int = 0
     output_tokens: int = 0
     reported_cost_usd: float | None = None
     model_name: str = ""
@@ -373,6 +438,7 @@ class LLMJudgeRanker:
                 phase="ranking",
                 model_name=out.model_name,
                 input_tokens=out.input_tokens,
+                cached_input_tokens=out.cached_input_tokens,
                 output_tokens=out.output_tokens,
                 reported_cost_usd=out.reported_cost_usd,
                 wall_clock_seconds=wall_s,
