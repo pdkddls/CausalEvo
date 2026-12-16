@@ -253,6 +253,27 @@ def run_snapshot_conformance_suite(*, iterations: int = 5) -> ConformanceReport:
             )
         )
 
+        # Check 9: Docker-mountable self-contained git objects (no host alternates) + nested fork
+        alternates_file = a_dir / ".git" / "objects" / "info" / "alternates"
+        nested_ckpt = mgr.capture_pre_action(
+            repo_dir=a_dir,
+            run_id="run_conformance_nested",
+            step_idx=4,
+            role="verifier",
+            parent_checkpoint_id=ckpt.checkpoint_id,
+        )
+        branch_c = mgr.restore_to_branch(nested_ckpt.checkpoint_id, branch_name="branch_c_nested")
+        c_fixed = "return a + b\n" in (branch_c.branch_dir / "src" / "calc.py").read_text(encoding="utf-8")
+        c_no_alt = not (branch_c.branch_dir / ".git" / "objects" / "info" / "alternates").exists()
+        checks.append(
+            ConformanceCheckResult(
+                name="docker_self_contained_and_nested_fork",
+                passed=(not alternates_file.exists() and c_fixed and c_no_alt),
+                detail=f"no_host_alternates={not alternates_file.exists()}, nested_fork_ok={c_fixed and c_no_alt}",
+            )
+        )
+
+        branch_c.cleanup()
         branch_a.cleanup()
         branch_b.cleanup()
 

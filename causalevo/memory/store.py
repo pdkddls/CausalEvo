@@ -9,10 +9,12 @@ from typing import Any, Iterator
 from causalevo.core.schemas import (
     BudgetEntry,
     Checkpoint,
+    MCPAuditRecord,
     PolicySnapshot,
     RecoveryRecord,
     RunRecord,
     StepEvent,
+    ToolAccessEdge,
 )
 
 SCHEMA_SQL = """
@@ -101,6 +103,33 @@ CREATE TABLE IF NOT EXISTS policy_snapshots (
     created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS mcp_audit (
+    audit_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    allowed INTEGER NOT NULL,
+    succeeded INTEGER NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_mcp_audit_run ON mcp_audit(run_id, step_idx);
+
+CREATE TABLE IF NOT EXISTS tool_edges (
+    edge_id TEXT PRIMARY KEY,
+    run_id TEXT NOT NULL,
+    step_idx INTEGER NOT NULL,
+    role TEXT NOT NULL,
+    tool_name TEXT NOT NULL,
+    access_kind TEXT NOT NULL,
+    target_path TEXT,
+    evidence_level TEXT NOT NULL,
+    timestamp TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_edges_run ON tool_edges(run_id, step_idx);
 """
 
 
@@ -114,6 +143,8 @@ class SQLiteStore:
         "budget_ledger",
         "recovery_records",
         "policy_snapshots",
+        "mcp_audit",
+        "tool_edges",
     }
 
     def __init__(self, db_path: str | Path) -> None:
@@ -354,6 +385,66 @@ class SQLiteStore:
                 "SELECT payload_json FROM policy_snapshots WHERE is_active = 1 LIMIT 1"
             ).fetchone()
             return PolicySnapshot.model_validate_json(row["payload_json"]) if row else None
+
+    # --- W2: MCP Audit & Tool Access Edges ---
+    def append_mcp_audit(self, record: MCPAuditRecord) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO mcp_audit
+                (audit_id, run_id, step_idx, role, tool_name, allowed, succeeded, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    record.audit_id,
+                    record.run_id,
+                    record.step_idx,
+                    record.role,
+                    record.tool_name,
+                    int(record.allowed),
+                    int(record.succeeded),
+                    record.timestamp,
+                    record.model_dump_json(),
+                ),
+            )
+
+    def list_mcp_audits(self, run_id: str) -> list[MCPAuditRecord]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM mcp_audit WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                (run_id,),
+            ).fetchall()
+            return [MCPAuditRecord.model_validate_json(r["payload_json"]) for r in rows]
+
+    def append_tool_edge(self, edge: ToolAccessEdge) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO tool_edges
+                (edge_id, run_id, step_idx, role, tool_name, access_kind, target_path, evidence_level, timestamp, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    edge.edge_id,
+                    edge.run_id,
+                    edge.step_idx,
+                    edge.role,
+                    edge.tool_name,
+                    edge.access_kind,
+                    edge.target_path,
+                    edge.evidence_level,
+                    edge.timestamp,
+                    edge.model_dump_json(),
+                ),
+            )
+
+    def list_tool_edges(self, run_id: str) -> list[ToolAccessEdge]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM tool_edges WHERE run_id = ? ORDER BY step_idx ASC, timestamp ASC",
+                (run_id,),
+            ).fetchall()
+            return [ToolAccessEdge.model_validate_json(r["payload_json"]) for r in rows]
 
     # --- Reproducible JSONL Export ---
     def export_table_jsonl(self, table: str, out_path: str | Path) -> int:

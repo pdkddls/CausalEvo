@@ -178,3 +178,101 @@ class PolicySnapshot(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     is_active: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
+
+
+# --- W2: Typed Multi-Agent Handoff Contracts, MCP Audit & Context Metrics ---
+
+
+class EvidenceRef(BaseModel):
+    path: str
+    start_line: int | None = None
+    end_line: int | None = None
+    symbol: str | None = None
+    artifact_sha256: str | None = None
+    note: str = ""
+
+
+class FindingPacket(BaseModel):
+    """Structured handoff emitted by Explorer and consumed by Patcher."""
+
+    suspected_files: list[str] = Field(default_factory=list)
+    root_cause_hypothesis: str
+    evidence: list[EvidenceRef] = Field(default_factory=list)
+    confidence: float = Field(default=0.5, ge=0.0, le=1.0)
+    open_questions: list[str] = Field(default_factory=list)
+
+
+class PatchProposal(BaseModel):
+    """Structured handoff emitted by Patcher; Verifier sees diff/files, NEVER Patcher CoT."""
+
+    modified_files: list[str] = Field(default_factory=list)
+    patch_diff: str = ""
+    change_summary: str = ""
+    self_check_commands: list[str] = Field(default_factory=list)
+
+
+class VerifyVerdict(BaseModel):
+    """Structured decision emitted by independent Verifier to Deterministic Controller."""
+
+    decision: Literal["pass", "retry", "stop"]
+    tests_passed: bool
+    test_returncode: int | None = None
+    test_output_artifact_sha256: str | None = None
+    blocking_issues: list[str] = Field(default_factory=list)
+    failure_diagnosis: str = ""
+    symptom_tags: list[str] = Field(default_factory=list)
+
+
+class ToolAccessEdge(BaseModel):
+    """Audited tool-access edge captured by RoleMCPProxy for W3 ExecutionDependencyGraph."""
+
+    edge_id: str
+    run_id: str
+    step_idx: int
+    role: str
+    tool_name: str
+    access_kind: Literal["read", "write", "symbol_parse", "test", "artifact_read", "denied"]
+    target_path: str | None = None
+    symbol_name: str | None = None
+    artifact_sha256: str | None = None
+    evidence_level: Literal[
+        "explicit_artifact",
+        "handoff_ref",
+        "write_after_read",
+        "file_access",
+        "symbol_ast",
+        "security_denial",
+    ] = "file_access"
+    allowed: bool = True
+    duration_ms: float = 0.0
+    error: str = ""
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class MCPAuditRecord(BaseModel):
+    audit_id: str
+    run_id: str
+    step_idx: int
+    role: str
+    tool_name: str
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    allowed: bool
+    denial_reason: str = ""
+    succeeded: bool = False
+    duration_ms: float = 0.0
+    raw_output_chars: int = 0
+    returned_chars: int = 0
+    artifact_sha256: str | None = None
+    error: str = ""
+    timestamp: str = Field(default_factory=utc_now_iso)
+
+
+class ContextMetrics(BaseModel):
+    role: str
+    raw_chars: int = 0
+    compiled_chars: int = 0
+    compression_ratio: float = 0.0
+    masked_observations: int = 0
+    offloaded_artifacts: int = 0
+    recalled_artifacts: int = 0
+

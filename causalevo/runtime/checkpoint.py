@@ -281,11 +281,19 @@ class CheckpointManager:
         if not source_repo.exists():
             raise CheckpointError(f"Source repository missing: {source_repo}")
 
-        # Clone with --shared --no-checkout: instant shared object access + completely isolated working tree & index
+        # Self-contained clone (NO --shared alternates host path!) so branch_dir is 100%
+        # mountable into Docker containers (/testbed) and safely supports nested forking.
         _run_git(
-            ["clone", "--shared", "--no-checkout", str(source_repo), str(branch_dir)],
+            ["clone", "--no-hardlinks", "--no-checkout", str(source_repo), str(branch_dir)],
             cwd=self.branches_root,
         )
+
+        # Fetch the pinned checkpoint commit(s) explicitly so workspace_tree_oid & real_index_tree_oid
+        # exist inside branch_dir's own self-contained .git/objects store.
+        refspecs = [f"{ckpt.pinned_ref}:{ckpt.pinned_ref}"]
+        if ckpt.real_index_tree_oid != ckpt.workspace_tree_oid:
+            refspecs.append(f"{ckpt.pinned_ref}_idx:{ckpt.pinned_ref}_idx")
+        _run_git(["fetch", str(source_repo), *refspecs], cwd=branch_dir)
 
         # Detach HEAD at base_commit
         _run_git(["checkout", "--detach", ckpt.base_commit], cwd=branch_dir)
