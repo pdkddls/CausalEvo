@@ -77,10 +77,12 @@ def load_llm_config_from_env(
     api_key = ""
     if provider == "deepseek":
         api_key = _get("DEEPSEEK_API_KEY") or _get("OPENAI_API_KEY")
+    elif provider == "qwen":
+        api_key = _get("DASHSCOPE_API_KEY") or _get("OPENAI_API_KEY")
     elif provider == "openrouter":
         api_key = _get("OPENROUTER_API_KEY") or _get("OPENAI_API_KEY")
     else:
-        api_key = _get("OPENAI_API_KEY") or _get("DEEPSEEK_API_KEY")
+        api_key = _get("OPENAI_API_KEY") or _get("DEEPSEEK_API_KEY") or _get("DASHSCOPE_API_KEY")
 
     base_url = _get("OPENAI_BASE_URL") or _DEFAULT_BASE_URLS.get(
         provider, "https://api.openai.com/v1"

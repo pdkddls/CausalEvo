@@ -30,6 +30,12 @@ DEFAULT_PRICING: dict[str, ModelPricing] = {
     "deepseek/deepseek-chat": ModelPricing(0.27, 0.07, 1.10),
     "deepseek/deepseek-reasoner": ModelPricing(0.55, 0.14, 2.19),
     "openai/gpt-4o-mini": ModelPricing(0.15, 0.075, 0.60),
+    "openai/gpt-4o": ModelPricing(2.50, 1.25, 10.00),
+    "openai/gpt-4.1-mini": ModelPricing(0.40, 0.10, 1.60),
+    "qwen/qwen-plus": ModelPricing(0.40, 0.10, 1.20),
+    "qwen/qwen-turbo": ModelPricing(0.05, 0.0125, 0.20),
+    "qwen/qwen-max": ModelPricing(1.60, 0.40, 6.40),
+    "qwen/qwen2.5-coder-32b-instruct": ModelPricing(0.30, 0.075, 0.90),
     "anthropic/claude-sonnet": ModelPricing(3.00, 0.30, 15.00),
 }
 
