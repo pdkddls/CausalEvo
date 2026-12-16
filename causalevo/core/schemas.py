@@ -1,9 +1,10 @@
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 
 def utc_now_iso() -> str:
@@ -219,6 +220,51 @@ class PolicySnapshot(BaseModel):
     metrics: dict[str, Any] = Field(default_factory=dict)
     is_active: bool = False
     created_at: str = Field(default_factory=utc_now_iso)
+
+    @model_validator(mode="after")
+    def _validate_policy_contract(self) -> PolicySnapshot:
+        if not self.policy_version.strip():
+            raise ValueError("policy_version must be non-empty")
+        if self.parent_version is not None and self.parent_version == self.policy_version:
+            raise ValueError(f"Self-loop parent_version detected for {self.policy_version!r}")
+        if len(self.feature_names) != len(self.weights):
+            raise ValueError(
+                f"feature_names/weights length mismatch: {len(self.feature_names)} != {len(self.weights)}"
+            )
+        if self.control_weights and len(self.control_weights) != len(self.feature_names):
+            raise ValueError(
+                f"control_weights length mismatch: {len(self.control_weights)} != {len(self.feature_names)}"
+            )
+        if self.cost_weights and len(self.cost_weights) != len(self.feature_names):
+            raise ValueError(
+                f"cost_weights length mismatch: {len(self.cost_weights)} != {len(self.feature_names)}"
+            )
+        if self.objective_mode == "control_calibrated_lift" and not self.control_weights:
+            raise ValueError(
+                "objective_mode='control_calibrated_lift' requires non-empty control_weights"
+            )
+        scalars = [
+            ("intercept", self.intercept),
+            ("control_intercept", self.control_intercept),
+            ("cost_intercept", self.cost_intercept),
+            ("cost_lambda", self.cost_lambda),
+            ("l2_alpha", self.l2_alpha),
+        ]
+        for name, val in scalars:
+            if not math.isfinite(val):
+                raise ValueError(f"Non-finite PolicySnapshot field {name}={val!r}")
+        if self.l2_alpha <= 0.0:
+            raise ValueError(f"l2_alpha must be > 0, got {self.l2_alpha}")
+        if self.cost_lambda < 0.0:
+            raise ValueError(f"cost_lambda must be >= 0, got {self.cost_lambda}")
+        for vec_name, vec in (
+            ("weights", self.weights),
+            ("control_weights", self.control_weights),
+            ("cost_weights", self.cost_weights),
+        ):
+            if any(not math.isfinite(v) for v in vec):
+                raise ValueError(f"Non-finite value in PolicySnapshot.{vec_name}")
+        return self
 
 
 # --- W2: Typed Multi-Agent Handoff Contracts, MCP Audit & Context Metrics ---

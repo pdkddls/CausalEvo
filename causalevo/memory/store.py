@@ -116,9 +116,12 @@ CREATE TABLE IF NOT EXISTS policy_snapshots (
     parent_version TEXT,
     policy_type TEXT NOT NULL,
     is_active INTEGER NOT NULL DEFAULT 0,
+    was_activated INTEGER NOT NULL DEFAULT 0,
     created_at TEXT NOT NULL,
     payload_json TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS ux_one_active_policy
+    ON policy_snapshots(is_active) WHERE is_active = 1;
 
 CREATE TABLE IF NOT EXISTS mcp_audit (
     audit_id TEXT PRIMARY KEY,
@@ -435,41 +438,119 @@ class SQLiteStore:
         return out
 
     # --- Policy Snapshots & Rollback ---
-    def save_policy_snapshot(self, policy: PolicySnapshot, *, activate: bool = False) -> None:
+    def save_policy_snapshot(
+        self,
+        policy: PolicySnapshot,
+        *,
+        activate: bool = False,
+        expected_active_version: str | None = None,
+    ) -> None:
+        """Persist an IMMUTABLE PolicySnapshot (W4.5 Codex P0-05 & P0-06 fixes).
+
+        - Refuses overwriting any existing `policy_version` (immutable asset store).
+        - Forces `is_active = bool(activate)` so rejected snapshots can NEVER sneak in active.
+        - Validates lineage (parent_version != policy_version and parent exists in store).
+        - Optionally enforces optimistic concurrency guard `expected_active_version` on activation.
+        """
+        if policy.parent_version is not None and policy.parent_version == policy.policy_version:
+            raise ValueError(f"Self-loop parent_version rejected: {policy.policy_version!r}")
+
+        normalized = policy.model_copy(update={"is_active": bool(activate)})
         with self._connect() as conn:
+            existing = conn.execute(
+                "SELECT 1 FROM policy_snapshots WHERE policy_version = ?",
+                (normalized.policy_version,),
+            ).fetchone()
+            if existing is not None:
+                raise ValueError(
+                    f"Policy snapshot {normalized.policy_version!r} already exists; "
+                    "historical snapshots are immutable and cannot be overwritten."
+                )
+
+            if normalized.parent_version is not None:
+                parent_row = conn.execute(
+                    "SELECT 1 FROM policy_snapshots WHERE policy_version = ?",
+                    (normalized.parent_version,),
+                ).fetchone()
+                if parent_row is None:
+                    raise KeyError(
+                        f"Parent policy snapshot {normalized.parent_version!r} not found in store"
+                    )
+
             if activate:
-                conn.execute("UPDATE policy_snapshots SET is_active = 0")
-                policy = policy.model_copy(update={"is_active": True})
+                if expected_active_version is not None:
+                    cur_rows = conn.execute(
+                        "SELECT policy_version FROM policy_snapshots WHERE is_active = 1"
+                    ).fetchall()
+                    cur_active = cur_rows[0]["policy_version"] if cur_rows else None
+                    if cur_active != expected_active_version:
+                        raise RuntimeError(
+                            f"Stale incumbent promotion rejected: expected active "
+                            f"{expected_active_version!r}, found {cur_active!r}"
+                        )
+                # Sync both SQL column and JSON payload of previous active row
+                prev_rows = conn.execute(
+                    "SELECT policy_version, payload_json FROM policy_snapshots WHERE is_active = 1"
+                ).fetchall()
+                for pr in prev_rows:
+                    deact = PolicySnapshot.model_validate_json(pr["payload_json"]).model_copy(
+                        update={"is_active": False}
+                    )
+                    conn.execute(
+                        "UPDATE policy_snapshots SET is_active = 0, payload_json = ? WHERE policy_version = ?",
+                        (deact.model_dump_json(), pr["policy_version"]),
+                    )
+
             conn.execute(
                 """
-                INSERT OR REPLACE INTO policy_snapshots
-                (policy_version, parent_version, policy_type, is_active, created_at, payload_json)
-                VALUES (?, ?, ?, ?, ?, ?)
+                INSERT INTO policy_snapshots
+                (policy_version, parent_version, policy_type, is_active, was_activated, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
-                    policy.policy_version,
-                    policy.parent_version,
-                    policy.policy_type,
-                    int(policy.is_active),
-                    policy.created_at,
-                    policy.model_dump_json(),
+                    normalized.policy_version,
+                    normalized.parent_version,
+                    normalized.policy_type,
+                    int(bool(activate)),
+                    int(bool(activate)),
+                    normalized.created_at,
+                    normalized.model_dump_json(),
                 ),
             )
 
-    def activate_policy(self, policy_version: str) -> PolicySnapshot:
+    def activate_policy(
+        self,
+        policy_version: str,
+        *,
+        require_previously_activated: bool = False,
+    ) -> PolicySnapshot:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT payload_json FROM policy_snapshots WHERE policy_version = ?",
+                "SELECT was_activated, payload_json FROM policy_snapshots WHERE policy_version = ?",
                 (policy_version,),
             ).fetchone()
             if not row:
                 raise KeyError(f"Policy snapshot not found: {policy_version}")
-            conn.execute("UPDATE policy_snapshots SET is_active = 0")
+            if require_previously_activated and not bool(row["was_activated"]):
+                raise ValueError(
+                    f"Rollback refused: policy {policy_version!r} was never published/activated"
+                )
+            prev_rows = conn.execute(
+                "SELECT policy_version, payload_json FROM policy_snapshots WHERE is_active = 1"
+            ).fetchall()
+            for pr in prev_rows:
+                deact = PolicySnapshot.model_validate_json(pr["payload_json"]).model_copy(
+                    update={"is_active": False}
+                )
+                conn.execute(
+                    "UPDATE policy_snapshots SET is_active = 0, payload_json = ? WHERE policy_version = ?",
+                    (deact.model_dump_json(), pr["policy_version"]),
+                )
             policy = PolicySnapshot.model_validate_json(row["payload_json"]).model_copy(
                 update={"is_active": True}
             )
             conn.execute(
-                "UPDATE policy_snapshots SET is_active = 1, payload_json = ? WHERE policy_version = ?",
+                "UPDATE policy_snapshots SET is_active = 1, was_activated = 1, payload_json = ? WHERE policy_version = ?",
                 (policy.model_dump_json(), policy_version),
             )
             return policy
@@ -500,10 +581,14 @@ class SQLiteStore:
 
     def get_active_policy(self) -> PolicySnapshot | None:
         with self._connect() as conn:
-            row = conn.execute(
-                "SELECT payload_json FROM policy_snapshots WHERE is_active = 1 LIMIT 1"
-            ).fetchone()
-            return PolicySnapshot.model_validate_json(row["payload_json"]) if row else None
+            rows = conn.execute(
+                "SELECT payload_json FROM policy_snapshots WHERE is_active = 1"
+            ).fetchall()
+            if len(rows) > 1:
+                raise RuntimeError(
+                    f"Database integrity error: {len(rows)} active policy snapshots found"
+                )
+            return PolicySnapshot.model_validate_json(rows[0]["payload_json"]) if rows else None
 
     # --- W2: MCP Audit & Tool Access Edges ---
     def append_mcp_audit(self, record: MCPAuditRecord) -> None:
