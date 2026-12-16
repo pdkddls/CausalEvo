@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import math
 import random
 import time
 from dataclasses import dataclass, field
@@ -106,8 +107,22 @@ DEFAULT_HEURISTIC_POLICY = PolicySnapshot(
 )
 
 
+def _sigmoid(z: float) -> float:
+    if z >= 0.0:
+        ez = math.exp(-min(z, 60.0))
+        return 1.0 / (1.0 + ez)
+    ez = math.exp(max(z, -60.0))
+    return ez / (1.0 + ez)
+
+
 class LinearPolicyRanker:
-    """Scores intervenable nodes using an immutable frozen PolicySnapshot (Round 0 heuristic OR W4 evolved)."""
+    """Scores intervenable nodes using an immutable frozen PolicySnapshot (Round 0 heuristic OR W4 evolved).
+
+    Supports three explicit decision objectives:
+    - `linear`:                  w^T x + b                                (Round-0 heuristic)
+    - `recovery_budget`:         sigma(w_T^T x + b_T) - lambda * c_T(x)   (W4 Recovery@B default)
+    - `control_calibrated_lift`: sigma(w_T^T x + b_T) - sigma(w_C^T x + b_C) - lambda * c_T(x)
+    """
 
     def __init__(
         self,
@@ -121,6 +136,20 @@ class LinearPolicyRanker:
                 f"PolicySnapshot feature_names/weights length mismatch: "
                 f"{len(src.feature_names)} != {len(src.weights)}"
             )
+        if src.control_weights and len(src.control_weights) != len(src.feature_names):
+            raise ValueError(
+                f"PolicySnapshot control_weights length mismatch: "
+                f"{len(src.control_weights)} != {len(src.feature_names)}"
+            )
+        if src.cost_weights and len(src.cost_weights) != len(src.feature_names):
+            raise ValueError(
+                f"PolicySnapshot cost_weights length mismatch: "
+                f"{len(src.cost_weights)} != {len(src.feature_names)}"
+            )
+        if src.objective_mode == "control_calibrated_lift" and not src.control_weights:
+            raise ValueError(
+                "objective_mode='control_calibrated_lift' requires non-empty control_weights"
+            )
         # Deep-copy to isolate ranker from any external mutation of the PolicySnapshot
         self.policy = src.model_copy(deep=True)
         self.policy_version = self.policy.policy_version
@@ -130,13 +159,53 @@ class LinearPolicyRanker:
             else f"R5_evolved_{self.policy.policy_version}"
         )
 
-    def _score(self, feat: dict[str, float]) -> float:
-        total = float(self.policy.intercept)
-        for fname, w in zip(self.policy.feature_names, self.policy.weights):
+    def _dot(self, feat: dict[str, float], weights: list[float], intercept: float) -> float:
+        total = float(intercept)
+        for fname, w in zip(self.policy.feature_names, weights):
             if fname not in feat:
                 raise KeyError(f"Required feature {fname!r} missing from candidate feature vector")
             total += float(w) * float(feat[fname])
         return total
+
+    def predict_components(self, feat: dict[str, float]) -> dict[str, float]:
+        """Return decomposed predictions: p_treatment, p_control, expected_cost_usd, score."""
+        raw_t = self._dot(feat, self.policy.weights, self.policy.intercept)
+        if self.policy.objective_mode == "linear":
+            return {
+                "p_treatment": _sigmoid(raw_t),
+                "p_control": 0.0,
+                "expected_cost_usd": 0.0,
+                "score": raw_t,
+            }
+
+        p_t = _sigmoid(raw_t)
+        p_c = (
+            _sigmoid(self._dot(feat, self.policy.control_weights, self.policy.control_intercept))
+            if self.policy.control_weights
+            else 0.0
+        )
+        c_hat = (
+            max(0.0, self._dot(feat, self.policy.cost_weights, self.policy.cost_intercept))
+            if self.policy.cost_weights
+            else 0.0
+        )
+        lam = float(self.policy.cost_lambda)
+        if self.policy.objective_mode == "recovery_budget":
+            score = p_t - lam * c_hat
+        elif self.policy.objective_mode == "control_calibrated_lift":
+            score = (p_t - p_c) - lam * c_hat
+        else:
+            raise ValueError(f"Unsupported objective_mode: {self.policy.objective_mode!r}")
+
+        return {
+            "p_treatment": p_t,
+            "p_control": p_c,
+            "expected_cost_usd": c_hat,
+            "score": score,
+        }
+
+    def _score(self, feat: dict[str, float]) -> float:
+        return self.predict_components(feat)["score"]
 
     def rank(self, graph: ExecutionDependencyGraph) -> list[RankedCandidate]:
         feat_map = graph.extract_features()

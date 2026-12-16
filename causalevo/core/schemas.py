@@ -204,9 +204,15 @@ class PolicySnapshot(BaseModel):
     policy_version: str
     parent_version: str | None = None
     policy_type: Literal["heuristic", "regularized_linear"] = "heuristic"
+    objective_mode: Literal["linear", "recovery_budget", "control_calibrated_lift"] = "linear"
     feature_names: list[str] = Field(default_factory=list)
-    weights: list[float] = Field(default_factory=list)
-    intercept: float = 0.0
+    weights: list[float] = Field(default_factory=list)  # Linear score OR treatment head w_T
+    intercept: float = 0.0  # Linear intercept OR treatment head b_T
+    control_weights: list[float] = Field(default_factory=list)  # Control baseline head w_C
+    control_intercept: float = 0.0
+    cost_weights: list[float] = Field(default_factory=list)  # Expected incremental cost head w_cost
+    cost_intercept: float = 0.0
+    cost_lambda: float = 0.0  # Budget penalty lambda in p_T(x) - lambda * c_T(x)
     l2_alpha: float = 1.0
     train_record_ids: list[str] = Field(default_factory=list)
     train_repos: list[str] = Field(default_factory=list)

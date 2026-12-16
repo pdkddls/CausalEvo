@@ -474,6 +474,30 @@ class SQLiteStore:
             )
             return policy
 
+    def get_policy(self, policy_version: str) -> PolicySnapshot | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT is_active, payload_json FROM policy_snapshots WHERE policy_version = ?",
+                (policy_version,),
+            ).fetchone()
+            if not row:
+                return None
+            return PolicySnapshot.model_validate_json(row["payload_json"]).model_copy(
+                update={"is_active": bool(row["is_active"])}
+            )
+
+    def list_policies(self) -> list[PolicySnapshot]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT is_active, payload_json FROM policy_snapshots ORDER BY created_at ASC"
+            ).fetchall()
+            return [
+                PolicySnapshot.model_validate_json(r["payload_json"]).model_copy(
+                    update={"is_active": bool(r["is_active"])}
+                )
+                for r in rows
+            ]
+
     def get_active_policy(self) -> PolicySnapshot | None:
         with self._connect() as conn:
             row = conn.execute(
