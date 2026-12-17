@@ -214,9 +214,17 @@ class RoleContextCompiler:
 
         if role == "patcher":
             if finding is not None:
+                # Render compact FindingPacket metadata + verified real code anchors (eliminates redundant re-reading!)
+                finding_meta = finding.model_copy(update={"code_anchors": []})
                 brief_sections.append(
-                    f"## Explorer FindingPacket\n{finding.model_dump_json(indent=2)}"
+                    f"## Explorer FindingPacket\n{finding_meta.model_dump_json(indent=2)}"
                 )
+                if finding.code_anchors:
+                    from causalevo.v3.evidence import render_evidence_anchors_markdown
+
+                    rendered_anchors = render_evidence_anchors_markdown(finding.code_anchors)
+                    if rendered_anchors:
+                        brief_sections.append(rendered_anchors)
             if previous_verdict is not None:
                 brief_sections.append(
                     "## Previous Verifier Diagnosis (Fresh Retry Window)\n"
@@ -277,10 +285,31 @@ class RoleContextCompiler:
         # Append lightweight turn-budget reminder ONLY to the latest user message (preserves prefix cache!)
         if local_turn is not None and max_turns is not None and max_turns > 0 and messages:
             rem = max(0, max_turns - 1 - local_turn)
+            patcher_has_edit = (
+                role == "patcher"
+                and any(t.tool_name == "apply_file_edit" and t.succeeded for t in working_turns)
+            )
             if rem == 0:
+                if role == "patcher" and not patcher_has_edit:
+                    # v3 Protocol Fix: NEVER force empty patcher_finish on final turn!
+                    # Allow calling apply_file_edit on final turn (diff is auto-collected for verification).
+                    reminder = (
+                        f"\n\n[BUDGET NOTICE: FINAL TURN {local_turn + 1}/{max_turns} for patcher — "
+                        "NO SOURCE EDIT APPLIED YET. You MUST either call `apply_file_edit` NOW to apply your "
+                        "minimal fix (the workspace git diff will be auto-collected for verification), OR set "
+                        "`done=true` ONLY if you are genuinely blocked and cannot form a valid edit. "
+                        "Do NOT spend this final turn on read-only tools.]"
+                    )
+                else:
+                    reminder = (
+                        f"\n\n[BUDGET NOTICE: FINAL TURN {local_turn + 1}/{max_turns} for {role}. "
+                        "You MUST set done=true NOW and emit your final structured output (finding / patch_summary / verdict).]"
+                    )
+            elif role == "patcher" and not patcher_has_edit and len(working_turns) >= 3:
                 reminder = (
-                    f"\n\n[BUDGET NOTICE: FINAL TURN {local_turn + 1}/{max_turns} for {role}. "
-                    "You MUST set done=true NOW and emit your final structured output (finding / patch_summary / verdict).]"
+                    f"\n\n[EDIT NUDGE — Turn {local_turn + 1}/{max_turns} ({rem} turns left): "
+                    f"You already executed {len(working_turns)} actions with 0 edits. Use the verified code anchors "
+                    "above and call `apply_file_edit` now instead of re-reading files.]"
                 )
             elif rem <= 2:
                 action_hint = (

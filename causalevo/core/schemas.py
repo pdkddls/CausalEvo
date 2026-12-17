@@ -285,6 +285,7 @@ class FindingPacket(BaseModel):
     suspected_files: list[str] = Field(default_factory=list)
     root_cause_hypothesis: str
     evidence: list[EvidenceRef] = Field(default_factory=list)
+    code_anchors: list[dict[str, Any]] = Field(default_factory=list)
     confidence: float = Field(default=0.5, ge=0.0, le=1.0)
     open_questions: list[str] = Field(default_factory=list)
 

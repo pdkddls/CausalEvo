@@ -96,6 +96,7 @@ class RoleExecutionOutcome:
     last_pytest_returncode: int | None = None
     last_pytest_artifact_sha256: str | None = None
     overridden_step_id: str | None = None
+    working_turns: list[WorkingTurn] = field(default_factory=list)
 
 
 class RoleRunner:
@@ -402,4 +403,5 @@ class RoleRunner:
             last_pytest_returncode=last_pytest_rc,
             last_pytest_artifact_sha256=last_pytest_artifact_sha,
             overridden_step_id=overridden_step_id,
+            working_turns=list(working_turns),
         )

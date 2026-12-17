@@ -79,8 +79,15 @@ def _deterministic_git_patch(repo_dir: Path) -> tuple[list[str], str]:
     return sorted(set(modified_files)), diff.stdout
 
 
-def _enforce_verifier_test_proof(verdict: VerifyVerdict | None, observed_pytest_pass: bool, last_pytest_rc: int | None, last_pytest_artifact_sha: str | None) -> VerifyVerdict:
-    """P0-5: Verifier CANNOT claim pass/tests_passed without an observed passing run_pytest in this attempt."""
+def _enforce_verifier_test_proof(
+    verdict: VerifyVerdict | None,
+    observed_pytest_pass: bool,
+    last_pytest_rc: int | None,
+    last_pytest_artifact_sha: str | None,
+    *,
+    has_nonempty_diff: bool = True,
+) -> VerifyVerdict:
+    """P0-5 & v3 Empty-Diff Guard: Verifier CANNOT claim pass without passing pytest AND non-empty diff."""
     if verdict is None:
         return VerifyVerdict(
             decision="stop",
@@ -92,6 +99,26 @@ def _enforce_verifier_test_proof(verdict: VerifyVerdict | None, observed_pytest_
         )
 
     art_sha = verdict.test_output_artifact_sha256 or last_pytest_artifact_sha
+    if (verdict.decision == "pass" or verdict.tests_passed) and not has_nonempty_diff:
+        tags = sorted(set([*verdict.symptom_tags, "EMPTY_PATCH_DIFF"]))
+        return verdict.model_copy(
+            update={
+                "decision": "retry",
+                "tests_passed": False,
+                "test_returncode": last_pytest_rc,
+                "test_output_artifact_sha256": art_sha,
+                "blocking_issues": [
+                    *verdict.blocking_issues,
+                    "Candidate workspace has an empty git diff; cannot declare pass with zero code edits.",
+                ],
+                "failure_diagnosis": (
+                    verdict.failure_diagnosis
+                    or "Rejected empty-diff pass claim: Patcher produced zero source edits."
+                ),
+                "symptom_tags": tags,
+            }
+        )
+
     if (verdict.decision == "pass" or verdict.tests_passed) and not observed_pytest_pass:
         tags = sorted(set([*verdict.symptom_tags, "UNVERIFIED_PASS_CLAIM"]))
         return verdict.model_copy(
@@ -241,6 +268,16 @@ class DeterministicController:
                 finding = exp_out.finding or FindingPacket(
                     root_cause_hypothesis="Explorer finished without structured FindingPacket"
                 )
+                # v3 Shared L0 Upgrade: Materialize verified real code anchors from Explorer's reads
+                from causalevo.v3.evidence import attach_code_anchors_to_finding
+
+                finding = attach_code_anchors_to_finding(
+                    finding,
+                    exp_out.working_turns,
+                    repo_dir,
+                    max_anchors=4,
+                    max_total_chars=7200,
+                )
                 next_step = exp_out.last_step_idx + 1
                 last_ckpt = exp_out.last_checkpoint_id
                 first_attempt = 1
@@ -331,12 +368,14 @@ class DeterministicController:
                 next_step = ver_out.last_step_idx + 1
                 last_ckpt = ver_out.last_checkpoint_id
 
-                # P0-5: Enforce real observed pytest pass before trusting Verifier pass claim!
+                # P0-5 + v3 Empty-Diff Guard: Enforce real observed pytest pass & non-empty diff!
+                has_diff = bool(patch_proposal and patch_proposal.patch_diff.strip())
                 verdict = _enforce_verifier_test_proof(
                     ver_out.verdict,
                     ver_out.observed_pytest_pass,
                     ver_out.last_pytest_returncode,
                     ver_out.last_pytest_artifact_sha256,
+                    has_nonempty_diff=has_diff,
                 )
 
                 # P0-9: Explicitly authorize Verifier's test output artifact for Patcher on retry
