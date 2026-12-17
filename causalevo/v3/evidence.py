@@ -136,6 +136,88 @@ def attach_code_anchors_to_finding(
     return finding.model_copy(update={"code_anchors": anchors})
 
 
+def select_primary_anchor_deterministically(
+    code_anchors: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Select one stable, policy-independent primary anchor BEFORE any skill runs.
+
+    Both `has_exact_symbol` and `has_editable_span` MUST be computed from this SAME anchor
+    to prevent cross-anchor boolean combination loopholes (Codex Round 2 Sec 6.2).
+    """
+    for a in code_anchors:
+        if isinstance(a, dict) and a.get("path"):
+            return a
+    return None
+
+
+def compute_primary_anchor_quality(
+    code_anchors: list[dict[str, Any]],
+    repo_dir: Path,
+) -> tuple[bool, bool]:
+    """Deterministically compute `(has_exact_symbol, has_editable_span)` on the single primary anchor.
+
+    - Zero LLM calls.
+    - `has_exact_symbol`: True iff primary anchor carries a non-empty symbol name that resolves
+      deterministically in the file's Python AST (def / async def / class) on disk.
+    - `has_editable_span`: True iff primary anchor points to an existing editable source file
+      (not a protected test file) with valid `1 <= start_line <= end_line <= file_line_count`.
+    """
+    import ast
+    from causalevo.mcp_proxy.server import is_protected_test_path
+
+    anchor = select_primary_anchor_deterministically(code_anchors)
+    if anchor is None:
+        return False, False
+
+    rel = normalize_rel_path(str(anchor.get("path", "")))
+    if not rel:
+        return False, False
+
+    root = Path(repo_dir).resolve()
+    full = (root / rel).resolve()
+    try:
+        full.relative_to(root)
+    except ValueError:
+        return False, False
+    if not full.exists() or not full.is_file():
+        return False, False
+
+    try:
+        src = full.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return False, False
+
+    lines = src.splitlines()
+    line_count = len(lines)
+    start_ln = anchor.get("start_line")
+    end_ln = anchor.get("end_line")
+    editable = is_source_file(rel) and (not is_protected_test_path(rel))
+    has_editable_span = bool(
+        editable
+        and isinstance(start_ln, int)
+        and isinstance(end_ln, int)
+        and line_count > 0
+        and (1 <= start_ln <= end_ln <= line_count)
+    )
+
+    sym = str(anchor.get("symbol") or "").strip()
+    has_exact_symbol = False
+    if sym:
+        short_sym = sym.split(".")[-1]
+        try:
+            tree = ast.parse(src)
+            defined = {
+                getattr(node, "name", "")
+                for node in ast.walk(tree)
+                if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))
+            }
+            has_exact_symbol = (sym in defined) or (short_sym in defined)
+        except SyntaxError:
+            has_exact_symbol = False
+
+    return has_exact_symbol, has_editable_span
+
+
 def select_code_anchors(
     finding: FindingPacket,
     *,

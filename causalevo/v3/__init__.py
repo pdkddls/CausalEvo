@@ -3,25 +3,45 @@
 from causalevo.v3.evidence import (
     CodeAnchor,
     attach_code_anchors_to_finding,
+    compute_primary_anchor_quality,
     compute_repeated_read_ratio,
     reconstruct_explorer_evidence_from_store,
     render_evidence_anchors_markdown,
     select_code_anchors,
+    select_primary_anchor_deterministically,
 )
 from causalevo.v3.gates import (
+    EVOLUTION_GATE_FROZEN_R2,
+    G1_FROZEN_R2,
+    G2_FROZEN_R2,
+    G3_FROZEN_R2,
+    ArmEvaluationRecord,
+    BudgetCompartmentGuard,
     CandidateGateBundle,
+    DualCostLedger,
     FrozenRegistryManifest,
     GateConfig,
     GateDecision,
     GateMetrics,
     PairedReplayRecord,
+    R2EvolutionGateConfig,
+    R2PairMetrics,
+    R2StageGateConfig,
+    R2TripletDecision,
+    compute_break_even_tasks,
     compute_gate_metrics,
     compute_paired_evaluation_summary,
+    compute_r2_pair_metrics,
     evaluate_g1_train,
     evaluate_g2_dev,
     evaluate_g3_and_freeze_registry,
+    evaluate_r2_evolution_gate,
+    evaluate_r2_system_gate,
+    evaluate_r2_triplet_promotion,
     exact_mcnemar_p_value,
+    guarded_cost,
     load_frozen_registry,
+    paired_bootstrap_cost_ratio_ci,
     save_frozen_registry,
 )
 from causalevo.v3.proposer import (
@@ -32,9 +52,11 @@ from causalevo.v3.proposer import (
     save_skill_lineage,
 )
 from causalevo.v3.repair_loop import (
+    PreHandoffCheckpoint,
     V3RepairLoop,
     V3SharedConfig,
     V3TaskRunOutcome,
+    build_frozen_gen0_seed_registry,
     replay_attempt2_from_snapshot,
 )
 from causalevo.v3.skill_dsl import (

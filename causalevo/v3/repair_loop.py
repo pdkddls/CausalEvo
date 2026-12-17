@@ -4,6 +4,7 @@ import subprocess
 import tempfile
 import uuid
 from dataclasses import asdict, dataclass, field
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,9 +32,11 @@ from causalevo.runtime.role_runner import RolePolicy, RoleRunner, ToolProxyProto
 from causalevo.tracing.artifacts import ContentAddressedArtifactStore
 from causalevo.v3.evidence import (
     attach_code_anchors_to_finding,
+    compute_primary_anchor_quality,
     compute_repeated_read_ratio,
     select_code_anchors,
 )
+from causalevo.v3.gates import ArmEvaluationRecord, to_decimal
 from causalevo.v3.primitives import (
     ConstrainedReadProxyWrapper,
     RepairSuffixOutcome,
@@ -52,8 +55,10 @@ from causalevo.v3.skill_dsl import (
     CompiledEventPlan,
     FailureKind,
     Observation,
+    RegisteredSkill,
     ReproStatus,
     SkillDispatcher,
+    SkillProgram,
     SkillRegistry,
     TaskSkillRuntimeState,
     TestStatus,
@@ -80,9 +85,96 @@ class V3SharedConfig:
     per_task_budget_steps: int = 40
     repro_timeout_seconds: float = 35.0
     enable_verifier_llm: bool = True
+    boundary_case_shadow_only: bool = True
 
     def config_hash(self) -> str:
         return canonical_json_sha256(asdict(self))
+
+
+@dataclass(frozen=True)
+class PreHandoffCheckpoint:
+    """Frozen, policy-independent Explorer checkpoint captured strictly BEFORE `HANDOFF_READY`.
+
+    Guarantees `P(Z | X, pi_1) == P(Z | X, pi_0)` across Static / Gen-0 / Gen-1 branches on Train & Dev,
+    while carrying exact `prefix_cost_usd` so every branch accounts full deployment-equivalent cost.
+    """
+
+    task_id: str
+    repo: str
+    issue_prompt: str
+    base_commit: str
+    worktree_hash: str
+    finding: FindingPacket
+    neighbor_tests: tuple[str, ...]
+    has_exact_symbol: bool
+    has_editable_span: bool
+    has_issue_example: bool
+    has_neighbor_test: bool
+    issue_contract: str
+    explorer_turns_used: int
+    remaining_turn_budget: int
+    prefix_cost_usd: Decimal
+    prefix_tokens: int
+    model_config_hash: str
+    execution_config_hash: str
+    checkpoint_hash: str
+    domain_eligible: bool
+
+
+def build_frozen_gen0_seed_registry() -> SkillRegistry:
+    """Exact frozen Phase 1B manual seed library (`V3-Gen0`, Codex Round 2 Sec 5.2).
+
+    - L1_constrain_reads_anchored: `allow_single_fallback=False` (default)
+    - L2_rollback_reexplore_unchanged: rollback + Explorer re-localization on unchanged signature
+    - boundary_case NOT included (SHADOW ONLY)
+    """
+    l1_prog = SkillProgram.model_validate(
+        {
+            "version": 1,
+            "trigger": "HANDOFF_READY",
+            "conditions": [{"field": "anchor_count", "op": "ge", "value": 1}],
+            "actions": [
+                {"op": "constrain_reads", "max_reads": 1, "scope": "anchors", "allow_single_fallback": False},
+                {"op": "select_evidence", "mode": "issue_match", "top_k": 4},
+            ],
+        }
+    )
+    l2_prog = SkillProgram.model_validate(
+        {
+            "version": 1,
+            "trigger": "REPAIR_READY",
+            "conditions": [
+                {"field": "repro_status", "op": "eq", "value": "PATCH_FAIL"},
+                {"field": "failure_signature_unchanged", "op": "eq", "value": True},
+                {"field": "turns_left", "op": "ge", "value": 4},
+            ],
+            "actions": [
+                {"op": "set_repair_origin", "origin": "base"},
+                {"op": "handoff_to_explorer_with_evidence", "focus": "alternative_location", "max_turns": 2},
+                {"op": "force_repro_diff_feedback_to_patcher", "mode": "trace_and_diff"},
+            ],
+        }
+    )
+    return SkillRegistry(
+        [
+            RegisteredSkill(
+                skill_id="L1_constrain_reads_anchored",
+                program=l1_prog,
+                level=1,
+                program_hash=l1_prog.program_hash(),
+                hypothesis="Phase 1B frozen Gen-0 manual L1 seed.",
+            ),
+            RegisteredSkill(
+                skill_id="L2_rollback_reexplore_unchanged",
+                program=l2_prog,
+                level=2,
+                program_hash=l2_prog.program_hash(),
+                hypothesis="Phase 1B frozen Gen-0 manual L2 seed.",
+            ),
+        ],
+        registry_version="v3-gen0-manual-seeds",
+        max_size=2,
+    )
 
 
 @dataclass
@@ -116,6 +208,15 @@ class V3TaskRunOutcome:
     tokens: int
     repro_cost_usd: float
     repro_tokens: int
+    prefix_cost_usd: float = 0.0
+    suffix_cost_usd: float = 0.0
+    shared_prefix_used: bool = False
+    domain_eligible: bool = False
+    applied_primitives: list[str] = field(default_factory=list)
+    fallback_used: bool = False
+    fallback_telemetry: dict[str, Any] = field(default_factory=dict)
+    valid_completion: bool = True
+    shadow_boundary_logged: bool = False
     budget_violation: bool = False
     invalid_action: bool = False
     error: str = ""
@@ -126,6 +227,22 @@ class V3TaskRunOutcome:
         d.pop("final_diff", None)
         d.pop("replay_snapshot", None)
         return d
+
+    def to_arm_evaluation_record(self, *, eligible_override: bool | None = None) -> ArmEvaluationRecord:
+        return ArmEvaluationRecord(
+            task_id=self.task_id,
+            arm=self.arm,
+            solved=bool(self.resolved),
+            valid_nonempty_diff=bool(self.diff_nonempty),
+            valid_completion=bool(self.valid_completion),
+            cost_usd=to_decimal(f"{self.cost_usd:.8f}"),
+            tokens=int(self.tokens),
+            eligible=self.domain_eligible if eligible_override is None else bool(eligible_override),
+            fired=bool(self.fired_skills),
+            applied=bool(self.applied_primitives),
+            fallback_used=bool(self.fallback_used),
+            protocol_violation=bool(self.budget_violation or self.invalid_action),
+        )
 
 
 def _count_diff_lines(diff_text: str) -> int:
@@ -251,6 +368,145 @@ class V3RepairLoop:
     def arm_name(self) -> str:
         return "V3_Evo" if self.registry.skills else "V3_Static"
 
+    def run_explorer_prefix(
+        self,
+        *,
+        task_id: str,
+        repo: str,
+        issue_prompt: str,
+        base_repo_dir: Path,
+        explorer_factory: Callable[[], RolePolicy],
+        split: str = "train",
+        model_config_hash: str = "default",
+        python_executable: str | None = None,
+        pythonpath_sub: str = ".",
+    ) -> PreHandoffCheckpoint:
+        """Execute ONLY the policy-independent Explorer prefix and freeze a `PreHandoffCheckpoint`.
+
+        - NEVER consults any SkillRegistry.
+        - Records exact `prefix_cost_usd` (`Decimal`) and `prefix_tokens` for dual-ledger accounting.
+        - Computes `has_exact_symbol` and `has_editable_span` on one deterministic primary anchor.
+        """
+        from causalevo.runtime.checkpoint import compute_workspace_content_hash
+
+        cfg = self.config
+        run_id = f"v3_prefix_{task_id}_{uuid.uuid4().hex[:8]}"
+        self.budget.register_branch_limits(
+            run_id,
+            {
+                "remaining_tokens": int(cfg.per_task_budget_tokens),
+                "remaining_cost_usd": float(cfg.per_task_budget_usd),
+                "remaining_wall_clock_seconds": 300.0,
+                "remaining_steps": max(8, cfg.explorer_turns + 2),
+            },
+        )
+        run_rec = RunRecord(
+            run_id=run_id,
+            root_run_id=run_id,
+            branch_id="prefix",
+            task_id=task_id,
+            repo=repo,
+            split=split,  # type: ignore[arg-type]
+            mode="v3_shared_explorer_prefix",
+            policy_version="policy_independent_prefix",
+            status="running",
+        )
+        self.store.save_run(run_rec)
+
+        with tempfile.TemporaryDirectory(prefix="causalevo_v3_prefix_") as tmp:
+            work_dir = Path(tmp) / "repo"
+            subprocess.run(
+                ["git", "-c", "core.autocrlf=false", "clone", "-q", str(base_repo_dir), str(work_dir)],
+                check=True,
+            )
+            subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=str(work_dir), check=True)
+            base_commit = (
+                subprocess.run(["git", "rev-parse", "HEAD"], cwd=str(work_dir), capture_output=True, text=True, check=True)
+                .stdout.strip()
+            )
+            wt_hash = compute_workspace_content_hash(work_dir)
+            base_proxy = RoleMCPProxy(
+                repo_dir=work_dir,
+                store=self.store,
+                artifacts=self.artifacts,
+                python_executable=python_executable,
+                pythonpath_sub=pythonpath_sub,
+            )
+            runner = RoleRunner(
+                store=self.store,
+                artifacts=self.artifacts,
+                checkpoints=self.checkpoints,
+                budget=self.budget,
+                mcp_proxy=base_proxy,
+                context_compiler=self.context_compiler,
+                repo_dir=str(work_dir),
+            )
+            exp_out = runner.run_role(
+                run_id=run_id,
+                root_run_id=run_id,
+                branch_id="prefix",
+                role="explorer",
+                issue_prompt=issue_prompt,
+                policy=explorer_factory(),
+                start_step_idx=0,
+                attempt=0,
+                max_patch_attempts=cfg.max_patch_attempts,
+                max_turns=cfg.explorer_turns,
+                phase="baseline",
+            )
+            neighbor_tests = _extract_neighbor_tests(exp_out.working_turns)
+            finding = exp_out.finding or FindingPacket(
+                root_cause_hypothesis="Explorer finished without structured FindingPacket"
+            )
+            finding = attach_code_anchors_to_finding(
+                finding,
+                exp_out.working_turns,
+                work_dir,
+                max_anchors=cfg.max_anchor_count,
+                max_total_chars=cfg.max_evidence_chars,
+            )
+            has_exact_sym, has_edit_span = compute_primary_anchor_quality(finding.code_anchors, work_dir)
+            has_issue_ex, has_nb_test, issue_contract = extract_issue_features(issue_prompt, neighbor_tests)
+
+        run_rec.status = "passed"
+        run_rec.finished_at = utc_now_iso()
+        self.store.save_run(run_rec)
+        bsum = self.budget.summary(run_id)
+        prefix_cost = to_decimal(f"{float(bsum.model_cost_usd):.8f}")
+        ckpt_hash = canonical_json_sha256(
+            {
+                "task_id": task_id,
+                "base_commit": base_commit,
+                "worktree_hash": wt_hash,
+                "finding": finding.model_dump(),
+                "neighbor_tests": neighbor_tests,
+                "execution_config_hash": self.shared_config_hash,
+                "model_config_hash": model_config_hash,
+            }
+        )
+        return PreHandoffCheckpoint(
+            task_id=task_id,
+            repo=repo,
+            issue_prompt=issue_prompt,
+            base_commit=base_commit,
+            worktree_hash=wt_hash,
+            finding=finding,
+            neighbor_tests=tuple(neighbor_tests),
+            has_exact_symbol=has_exact_sym,
+            has_editable_span=has_edit_span,
+            has_issue_example=has_issue_ex,
+            has_neighbor_test=has_nb_test,
+            issue_contract=issue_contract,
+            explorer_turns_used=exp_out.turns_executed,
+            remaining_turn_budget=cfg.patcher_attempt1_turns,
+            prefix_cost_usd=prefix_cost,
+            prefix_tokens=int(bsum.total_tokens),
+            model_config_hash=model_config_hash,
+            execution_config_hash=self.shared_config_hash,
+            checkpoint_hash=ckpt_hash,
+            domain_eligible=(len(finding.code_anchors) >= 1),
+        )
+
     def run_task(
         self,
         *,
@@ -265,6 +521,7 @@ class V3RepairLoop:
         hidden_eval_fn: Callable[[Path], bool] | None = None,
         split: str = "test",
         arm_override: str | None = None,
+        pre_handoff_checkpoint: PreHandoffCheckpoint | None = None,
         python_executable: str | None = None,
         pythonpath_sub: str = ".",
     ) -> V3TaskRunOutcome:
@@ -320,11 +577,18 @@ class V3RepairLoop:
         resolved = False
         err_str = ""
         budget_violation = False
+        valid_completion = True
+        shadow_boundary_logged = False
+        applied_primitives: list[str] = []
+        domain_eligible = False
+        shared_prefix_used = pre_handoff_checkpoint is not None
+        prefix_cost_dec = pre_handoff_checkpoint.prefix_cost_usd if pre_handoff_checkpoint is not None else Decimal("0")
+        prefix_tokens_val = pre_handoff_checkpoint.prefix_tokens if pre_handoff_checkpoint is not None else 0
         replay_snapshot: dict[str, Any] | None = None
 
         def _rem_cost_ratio() -> float:
             bs = self.budget.summary(run_id)
-            spent = float(bs.model_cost_usd) + repro_cost_usd
+            spent = float(prefix_cost_dec) + float(bs.model_cost_usd) + repro_cost_usd
             rem = max(0.0, cfg.per_task_budget_usd - spent)
             return round(min(1.0, rem / max(1e-9, cfg.per_task_budget_usd)), 4)
 
@@ -366,37 +630,53 @@ class V3RepairLoop:
             verdict_att1: VerifyVerdict | None = None
 
             try:
-                # --- STAGE 1: EXPLORER ---
-                runner = _make_runner(base_proxy)
-                exp_out = runner.run_role(
-                    run_id=run_id,
-                    root_run_id=run_id,
-                    branch_id=branch_id,
-                    role="explorer",
-                    issue_prompt=issue_prompt,
-                    policy=explorer_factory(),
-                    start_step_idx=next_step,
-                    attempt=0,
-                    max_patch_attempts=cfg.max_patch_attempts,
-                    max_turns=cfg.explorer_turns,
-                    parent_checkpoint_id=last_ckpt,
-                    phase="baseline",
-                )
-                next_step = exp_out.last_step_idx + 1
-                last_ckpt = exp_out.last_checkpoint_id
-                neighbor_tests = _extract_neighbor_tests(exp_out.working_turns)
-                finding = exp_out.finding or FindingPacket(
-                    root_cause_hypothesis="Explorer finished without structured FindingPacket"
-                )
-                finding = attach_code_anchors_to_finding(
-                    finding,
-                    exp_out.working_turns,
-                    work_dir,
-                    max_anchors=cfg.max_anchor_count,
-                    max_total_chars=cfg.max_evidence_chars,
-                )
-
-                has_issue_ex, has_nb_test, issue_contract = extract_issue_features(issue_prompt, neighbor_tests)
+                # --- STAGE 1: EXPLORER (or restore frozen Pre-Handoff Checkpoint for shared-prefix Train/Dev) ---
+                exp_working_turns: list[WorkingTurn] = []
+                if pre_handoff_checkpoint is not None:
+                    finding = pre_handoff_checkpoint.finding.model_copy(deep=True)
+                    neighbor_tests = list(pre_handoff_checkpoint.neighbor_tests)
+                    has_exact_sym = pre_handoff_checkpoint.has_exact_symbol
+                    has_edit_span = pre_handoff_checkpoint.has_editable_span
+                    has_issue_ex = pre_handoff_checkpoint.has_issue_example
+                    has_nb_test = pre_handoff_checkpoint.has_neighbor_test
+                    issue_contract = pre_handoff_checkpoint.issue_contract  # type: ignore[assignment]
+                    domain_eligible = pre_handoff_checkpoint.domain_eligible
+                else:
+                    runner = _make_runner(base_proxy)
+                    exp_out = runner.run_role(
+                        run_id=run_id,
+                        root_run_id=run_id,
+                        branch_id=branch_id,
+                        role="explorer",
+                        issue_prompt=issue_prompt,
+                        policy=explorer_factory(),
+                        start_step_idx=next_step,
+                        attempt=0,
+                        max_patch_attempts=cfg.max_patch_attempts,
+                        max_turns=cfg.explorer_turns,
+                        parent_checkpoint_id=last_ckpt,
+                        phase="baseline",
+                    )
+                    bs_pre = self.budget.summary(run_id)
+                    prefix_cost_dec = to_decimal(f"{float(bs_pre.model_cost_usd):.8f}")
+                    prefix_tokens_val = int(bs_pre.total_tokens)
+                    next_step = exp_out.last_step_idx + 1
+                    last_ckpt = exp_out.last_checkpoint_id
+                    exp_working_turns = list(exp_out.working_turns)
+                    neighbor_tests = _extract_neighbor_tests(exp_working_turns)
+                    finding = exp_out.finding or FindingPacket(
+                        root_cause_hypothesis="Explorer finished without structured FindingPacket"
+                    )
+                    finding = attach_code_anchors_to_finding(
+                        finding,
+                        exp_working_turns,
+                        work_dir,
+                        max_anchors=cfg.max_anchor_count,
+                        max_total_chars=cfg.max_evidence_chars,
+                    )
+                    has_exact_sym, has_edit_span = compute_primary_anchor_quality(finding.code_anchors, work_dir)
+                    has_issue_ex, has_nb_test, issue_contract = extract_issue_features(issue_prompt, neighbor_tests)
+                    domain_eligible = len(finding.code_anchors) >= 1
 
                 # --- EVENT 1: HANDOFF_READY ---
                 obs_handoff = Observation(
@@ -409,12 +689,15 @@ class V3RepairLoop:
                     has_issue_example=has_issue_ex,
                     has_neighbor_test=has_nb_test,
                     issue_contract=issue_contract,
+                    has_exact_symbol=has_exact_sym,
+                    has_editable_span=has_edit_span,
                 )
                 handoff_plan = _dispatch(obs_handoff)
                 h_acts = {a.op: a for a in handoff_plan.actions}
 
                 att1_pat_turns = cfg.patcher_attempt1_turns
                 if "handoff_to_explorer_with_evidence" in h_acts:
+                    applied_primitives.append("handoff_to_explorer_with_evidence")
                     h_exp = h_acts["handoff_to_explorer_with_evidence"]
                     extra_turns = int(getattr(h_exp, "max_turns", 1))
                     focus = str(getattr(h_exp, "focus", "caller"))
@@ -440,7 +723,7 @@ class V3RepairLoop:
                     next_step = exp2_out.last_step_idx + 1
                     last_ckpt = exp2_out.last_checkpoint_id
                     att1_pat_turns = max(2, att1_pat_turns - exp2_out.turns_executed)
-                    merged_turns = list(exp_out.working_turns) + list(exp2_out.working_turns)
+                    merged_turns = list(exp_working_turns) + list(exp2_out.working_turns)
                     finding = attach_code_anchors_to_finding(
                         exp2_out.finding or finding,
                         merged_turns,
@@ -451,6 +734,8 @@ class V3RepairLoop:
 
                 if "select_evidence" in h_acts:
                     se = h_acts["select_evidence"]
+                    if not handoff_plan.is_default:
+                        applied_primitives.append("select_evidence")
                     finding = select_code_anchors(
                         finding,
                         mode=str(getattr(se, "mode", "issue_match")),
@@ -460,7 +745,9 @@ class V3RepairLoop:
                     )
 
                 pat1_proxy: ToolProxyProtocol = base_proxy
+                pat1_turns_remaining_box = [att1_pat_turns]
                 if "constrain_reads" in h_acts:
+                    applied_primitives.append("constrain_reads")
                     cr = h_acts["constrain_reads"]
                     anchor_files = {str(a.get("path", "")) for a in finding.code_anchors if a.get("path")}
                     pat1_proxy = ConstrainedReadProxyWrapper(
@@ -468,6 +755,11 @@ class V3RepairLoop:
                         max_reads=int(getattr(cr, "max_reads", 2)),
                         scope=str(getattr(cr, "scope", "anchor_files")),
                         anchor_files=anchor_files,
+                        allow_single_fallback=bool(getattr(cr, "allow_single_fallback", False)),
+                        runtime_state=state,
+                        has_nonempty_diff_fn=lambda: bool(_deterministic_git_patch(work_dir)[1].strip()),
+                        remaining_turns_fn=lambda: pat1_turns_remaining_box[0],
+                        remaining_budget_fn=_rem_cost_ratio,
                     )
 
                 # --- STAGE 2: PATCHER ATTEMPT 1 (with mid-stage EVENT 2: PATCH_PROGRESS) ---
@@ -475,6 +767,7 @@ class V3RepairLoop:
                 paused_at_turn: list[int] = []
 
                 def _on_pat1_turn(local_turn: int, wturns: list[WorkingTurn]) -> bool:
+                    pat1_turns_remaining_box[0] = max(0, att1_pat_turns - (local_turn + 1))
                     # Only pause if an actual non-default PATCH_PROGRESS skill fires!
                     if local_turn + 1 >= att1_pat_turns:
                         return False
@@ -490,6 +783,8 @@ class V3RepairLoop:
                         has_issue_example=has_issue_ex,
                         has_neighbor_test=has_nb_test,
                         issue_contract=issue_contract,
+                        has_exact_symbol=has_exact_sym,
+                        has_editable_span=has_edit_span,
                     )
                     plan_p = _dispatch(obs_prog)
                     if not plan_p.is_default and plan_p.actions:
@@ -534,6 +829,7 @@ class V3RepairLoop:
                             neighbor_tests=neighbor_tests,
                         )
                     if "constrain_reads" in p_acts:
+                        applied_primitives.append("constrain_reads")
                         cr = p_acts["constrain_reads"]
                         anchor_files = {str(a.get("path", "")) for a in finding.code_anchors if a.get("path")}
                         resumed_proxy = ConstrainedReadProxyWrapper(
@@ -541,9 +837,15 @@ class V3RepairLoop:
                             max_reads=int(getattr(cr, "max_reads", 1)),
                             scope=str(getattr(cr, "scope", "anchor_files")),
                             anchor_files=anchor_files,
+                            allow_single_fallback=bool(getattr(cr, "allow_single_fallback", False)),
+                            runtime_state=state,
+                            has_nonempty_diff_fn=lambda: bool(_deterministic_git_patch(work_dir)[1].strip()),
+                            remaining_turns_fn=lambda: max(0, att1_pat_turns - resume_turn),
+                            remaining_budget_fn=_rem_cost_ratio,
                         )
                     resumed_pol: RolePolicy = patcher_factory()
                     if "request_edit" in p_acts:
+                        applied_primitives.append("request_edit")
                         em = str(getattr(p_acts["request_edit"], "mode", "minimal"))
                         resumed_pol = StructuredGuidancePolicyWrapper(
                             resumed_pol,
@@ -604,7 +906,13 @@ class V3RepairLoop:
                     prop_plan = _dispatch(obs_prop)
                     pr_acts = {a.op: a for a in prop_plan.actions}
                     if "build_repro" in pr_acts:
-                        repro_strategy_used = str(getattr(pr_acts["build_repro"], "strategy", "issue_example"))
+                        req_strat = str(getattr(pr_acts["build_repro"], "strategy", "issue_example"))
+                        if req_strat == "boundary_case" and cfg.boundary_case_shadow_only:
+                            # Codex Round 2 Sec 5: boundary_case is SHADOW ONLY — NEVER alters online repair/rollback!
+                            shadow_boundary_logged = True
+                            repro_strategy_used = "issue_example"
+                        else:
+                            repro_strategy_used = req_strat
                     if "select_verification" in pr_acts:
                         ver_scope = str(getattr(pr_acts["select_verification"], "scope", "repro_first"))
 
@@ -825,9 +1133,13 @@ class V3RepairLoop:
                         has_issue_example=has_issue_ex,
                         has_neighbor_test=has_nb_test,
                         issue_contract=issue_contract,
+                        has_exact_symbol=has_exact_sym,
+                        has_editable_span=has_edit_span,
                     )
                     rep_plan = _dispatch(obs_rep)
                     r_acts = {a.op: a for a in rep_plan.actions}
+                    if not rep_plan.is_default:
+                        applied_primitives.extend(a.op for a in rep_plan.actions)
 
                     repair_origin = str(getattr(r_acts.get("set_repair_origin"), "origin", "current_patch"))
                     if repair_origin == "base":
@@ -901,6 +1213,11 @@ class V3RepairLoop:
                             max_reads=int(getattr(cr, "max_reads", 2)),
                             scope=str(getattr(cr, "scope", "anchor_files")),
                             anchor_files=anchor_files,
+                            allow_single_fallback=bool(getattr(cr, "allow_single_fallback", False)),
+                            runtime_state=state,
+                            has_nonempty_diff_fn=lambda: bool(_deterministic_git_patch(work_dir)[1].strip()),
+                            remaining_turns_fn=lambda: max(2, cfg.patcher_attempt2_turns - reexp_turns),
+                            remaining_budget_fn=_rem_cost_ratio,
                         )
 
                     fb_blocks: list[str] = []
@@ -1021,6 +1338,7 @@ class V3RepairLoop:
 
             except BudgetExceededError as exc:
                 err_str = repr(exc)
+                valid_completion = False
                 # Recover any valid patch already written to work_dir before budget cap fired!
                 final_mod_files, final_diff = _deterministic_git_patch(work_dir)
                 if final_diff.strip():
@@ -1040,6 +1358,7 @@ class V3RepairLoop:
                 run_rec.status = "passed" if resolved else "budget_exhausted"
             except Exception as exc:
                 err_str = repr(exc)
+                valid_completion = False
                 final_mod_files, final_diff = _deterministic_git_patch(work_dir)
                 run_rec.resolved = False
                 run_rec.status = "error"
@@ -1048,8 +1367,17 @@ class V3RepairLoop:
                 self.store.save_run(run_rec)
 
         bsum = self.budget.summary(run_id)
-        total_cost = round(float(bsum.model_cost_usd) + repro_cost_usd, 6)
-        total_tokens = int(bsum.total_tokens) + repro_tokens
+        if shared_prefix_used:
+            # Physical incremental spend for this branch is bsum + repro; deployment-equivalent adds shared prefix!
+            suffix_cost_dec = to_decimal(f"{float(bsum.model_cost_usd) + repro_cost_usd:.8f}")
+            total_cost_dec = prefix_cost_dec + suffix_cost_dec
+            total_tokens = prefix_tokens_val + int(bsum.total_tokens) + repro_tokens
+        else:
+            total_cost_dec = to_decimal(f"{float(bsum.model_cost_usd) + repro_cost_usd:.8f}")
+            suffix_cost_dec = max(Decimal("0"), total_cost_dec - prefix_cost_dec)
+            total_tokens = int(bsum.total_tokens) + repro_tokens
+
+        total_cost = round(float(total_cost_dec), 6)
         if total_cost > cfg.per_task_budget_usd * 1.15:
             budget_violation = True
 
@@ -1083,6 +1411,21 @@ class V3RepairLoop:
             tokens=total_tokens,
             repro_cost_usd=round(repro_cost_usd, 6),
             repro_tokens=repro_tokens,
+            prefix_cost_usd=round(float(prefix_cost_dec), 6),
+            suffix_cost_usd=round(float(suffix_cost_dec), 6),
+            shared_prefix_used=shared_prefix_used,
+            domain_eligible=domain_eligible,
+            applied_primitives=sorted(set(applied_primitives)),
+            fallback_used=state.fallback_used,
+            fallback_telemetry={
+                "fallback_requested": state.fallback_requested,
+                "fallback_used": state.fallback_used,
+                "fallback_reason": state.fallback_reason,
+                "reads_before_fallback": state.reads_before_fallback,
+                "reads_after_fallback": state.reads_after_fallback,
+            },
+            valid_completion=valid_completion,
+            shadow_boundary_logged=shadow_boundary_logged,
             budget_violation=budget_violation,
             invalid_action=False,
             error=err_str[:240],

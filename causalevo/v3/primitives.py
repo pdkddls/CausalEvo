@@ -30,10 +30,16 @@ from causalevo.v3.skill_dsl import (
 
 
 class ConstrainedReadProxyWrapper:
-    """Enforces `constrain_reads(max_reads, scope)` deterministically at the MCP proxy layer.
+    """Enforces `constrain_reads(max_reads, scope, allow_single_fallback)` deterministically at MCP proxy layer.
 
-    When Patcher exceeds `max_reads`, returns a structured refusal with available anchor paths
-    WITHOUT mutating files or crashing the agent.
+    Finite state machine (Codex Round 2 Sec 6.3):
+      UNCONSTRAINED -> READ_CONSTRAINED -> FALLBACK_RELEASED (irreversible, at most ONCE per task execution!)
+
+    - When `allow_single_fallback=False` (default, Gen-0 equivalent): blocks excess / out-of-scope reads.
+    - When `allow_single_fallback=True`: at the exact moment a read would be blocked, if
+      `not runtime_state.fallback_used` AND `not has_nonempty_diff_fn()` AND `remaining_turns_fn() > 1`
+      AND `remaining_budget_fn() > 0`, irreversibly releases the read constraint ONCE without adding
+      budget, resetting turns, or resetting read counters.
     """
 
     READ_TOOLS = frozenset({"read_file_lines", "read_file_slice", "search_text", "list_files"})
@@ -45,13 +51,25 @@ class ConstrainedReadProxyWrapper:
         max_reads: int,
         scope: str,
         anchor_files: set[str],
+        allow_single_fallback: bool = False,
+        runtime_state: TaskSkillRuntimeState | None = None,
+        has_nonempty_diff_fn: Callable[[], bool] | None = None,
+        remaining_turns_fn: Callable[[], int] | None = None,
+        remaining_budget_fn: Callable[[], float] | None = None,
     ) -> None:
         self._inner = inner
         self.max_reads = int(max_reads)
         self.scope = scope
         self.anchor_files = {p.replace("\\", "/").lstrip("./") for p in anchor_files}
+        self.allow_single_fallback = bool(allow_single_fallback)
+        self.runtime_state = runtime_state if runtime_state is not None else TaskSkillRuntimeState()
+        self._has_nonempty_diff_fn = has_nonempty_diff_fn
+        self._remaining_turns_fn = remaining_turns_fn
+        self._remaining_budget_fn = remaining_budget_fn
         self.reads_used = 0
         self.reads_blocked = 0
+        # Irreversible FSM: if task already consumed its single fallback earlier, never re-enter constrained mode
+        self.read_constraint_active = not self.runtime_state.fallback_used
 
     def list_allowed_tools(self, role: str) -> list[dict[str, Any]]:
         return self._inner.list_allowed_tools(role)
@@ -71,6 +89,26 @@ class ConstrainedReadProxyWrapper:
             root_run_id=root_run_id, branch_id=branch_id, mapping=mapping
         )
 
+    def _maybe_release_single_fallback(self, reason: str) -> bool:
+        if not self.allow_single_fallback:
+            return False
+        self.runtime_state.fallback_requested = True
+        if self.runtime_state.fallback_used:
+            return False
+        if self._has_nonempty_diff_fn is not None and self._has_nonempty_diff_fn():
+            return False
+        if self._remaining_turns_fn is not None and self._remaining_turns_fn() <= 1:
+            return False
+        if self._remaining_budget_fn is not None and self._remaining_budget_fn() <= 0.0:
+            return False
+
+        # Irreversible transition READ_CONSTRAINED -> FALLBACK_RELEASED (no budget/turn reset!)
+        self.runtime_state.fallback_used = True
+        self.runtime_state.fallback_reason = reason
+        self.runtime_state.reads_before_fallback = self.reads_used
+        self.read_constraint_active = False
+        return True
+
     def call_tool(
         self,
         *,
@@ -83,6 +121,19 @@ class ConstrainedReadProxyWrapper:
         branch_id: str = "main",
     ) -> MCPToolCallResult:
         if role == "patcher" and tool_name in self.READ_TOOLS:
+            if not self.read_constraint_active:
+                self.reads_used += 1
+                self.runtime_state.reads_after_fallback += 1
+                return self._inner.call_tool(
+                    run_id=run_id,
+                    step_idx=step_idx,
+                    role=role,
+                    tool_name=tool_name,
+                    arguments=arguments,
+                    root_run_id=root_run_id,
+                    branch_id=branch_id,
+                )
+
             norm_path = str(arguments.get("path", "")).replace("\\", "/").lstrip("./")
             scope_blocked = (
                 self.scope in {"anchors", "anchor_files"}
@@ -90,10 +141,25 @@ class ConstrainedReadProxyWrapper:
                 and bool(norm_path)
                 and norm_path not in self.anchor_files
             )
-            if self.reads_used >= self.max_reads or scope_blocked:
+            limit_blocked = self.reads_used >= self.max_reads
+            if limit_blocked or scope_blocked:
+                block_reason = "scope_blocked" if scope_blocked else "max_reads_reached"
+                if self._maybe_release_single_fallback(block_reason):
+                    self.reads_used += 1
+                    self.runtime_state.reads_after_fallback += 1
+                    return self._inner.call_tool(
+                        run_id=run_id,
+                        step_idx=step_idx,
+                        role=role,
+                        tool_name=tool_name,
+                        arguments=arguments,
+                        root_run_id=root_run_id,
+                        branch_id=branch_id,
+                    )
                 self.reads_blocked += 1
                 msg = (
-                    f"[SKILL CONSTRAINT: constrain_reads(max_reads={self.max_reads}, scope={self.scope})] "
+                    f"[SKILL CONSTRAINT: constrain_reads(max_reads={self.max_reads}, scope={self.scope}, "
+                    f"allow_single_fallback={self.allow_single_fallback})] "
                     f"Read budget for Patcher reached ({self.reads_used}/{self.max_reads}) or path outside "
                     f"anchor files ({sorted(self.anchor_files)}). Use the Verified Code Anchors already provided "
                     "and call `apply_file_edit` directly."
@@ -303,6 +369,7 @@ def execute_repair_ready_suffix(
                 max_reads=int(getattr(constrain_act, "max_reads", 1)),
                 scope=str(getattr(constrain_act, "scope", "anchors")),
                 anchor_files=anchor_files,
+                allow_single_fallback=bool(getattr(constrain_act, "allow_single_fallback", False)),
             )
 
         runner = RoleRunner(

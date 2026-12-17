@@ -113,8 +113,8 @@ def build_dsl_reference_prompt() -> str:
             "### 6 Observable Events & Allowed Actions:",
             *compat_lines,
             "",
-            "### 18 Deployment-Observable Condition Fields (1-layer AND, ops: eq|ne|lt|le|gt|ge):",
-            "  - bool (eq|ne ONLY): target_in_diff, failure_signature_unchanged, has_issue_example, has_neighbor_test",
+            "### 20 Deployment-Observable Condition Fields (1-layer AND, ops: eq|ne|lt|le|gt|ge):",
+            "  - bool (eq|ne ONLY): target_in_diff, failure_signature_unchanged, has_issue_example, has_neighbor_test, has_exact_symbol, has_editable_span",
             "  - int: attempt [1..2], turns_left [0..16], anchor_count [0..20], candidate_files [0..50], edit_count [0..50], diff_files [0..50], diff_lines [0..5000]",
             "  - float ratio [0.0..1.0]: repeated_read_ratio, changed_anchor_ratio, remaining_cost_ratio",
             "  - enum (eq|ne ONLY):",
@@ -125,7 +125,7 @@ def build_dsl_reference_prompt() -> str:
             "",
             "### 8 Typed Primitives (EXACT op & parameter values, NO extra fields, NO duplicate ops in same skill):",
             '  - {"op": "select_evidence", "mode": "issue_match"|"call_chain"|"definition"|"test_neighbor"|"failure_frame", "top_k": 1|2|3|4}',
-            '  - {"op": "constrain_reads", "max_reads": 0|1|2|3, "scope": "anchors"|"anchor_files"|"unrestricted"}',
+            '  - {"op": "constrain_reads", "max_reads": 0|1|2|3, "scope": "anchors"|"anchor_files"|"unrestricted", "allow_single_fallback": false|true}',
             '  - {"op": "request_edit", "mode": "minimal"|"replace_function"|"multi_site"}',
             '  - {"op": "build_repro", "strategy": "issue_example"|"boundary_case"|"exception_contract"|"existing_test_variant"}',
             '  - {"op": "select_verification", "scope": "repro_first"|"targeted_neighbor"|"changed_module"}',
@@ -358,14 +358,16 @@ class SkillProposer:
         dsl_ref = build_dsl_reference_prompt()
 
         sys_msg = (
-            "You are the CausalEvo v3 Evolution Plane Feedback Mutator (Gen-1+).\n"
-            "You are given Gen-0 parent skills together with their REAL paired Train counterfactual replay results "
-            "(wins, losses, diff_harms, solved cost/token ratios, and exact failure/success cases).\n"
-            "Mutate the parent skills to FIX observed negative transfers or sharpen trigger precision:\n"
-            "  - Add guard conditions (e.g., anchor_count, candidate_files, repeated_read_ratio, turns_left, failure_signature_unchanged, issue_contract) to eliminate harms.\n"
-            "  - Relax overly aggressive action parameters (e.g., constrain_reads max_reads 1 -> 2 or scope anchors -> anchor_files) when diff_nonempty dropped.\n"
-            "  - Remove harmful actions or adjust Explorer focus / max_turns.\n"
-            "  - EVERY child MUST specify `parent_hash` matching one of the provided parents and produce a NEW `program`.\n\n"
+            "You are the CausalEvo v3 Evolution Plane Feedback Mutator (Gen-1).\n"
+            "You are given frozen Gen-0 parent skills together with their REAL paired Train counterfactual replay results "
+            "(wins, losses, diff_harms, guarded cost ratios, and per-task observable telemetry).\n"
+            "Mutate the parent skills to eliminate observed negative transfer or improve guarded cost efficiency / solve rate.\n"
+            "Allowed structural mutations:\n"
+            "  - add_condition / remove_condition / tighten_condition / relax_condition\n"
+            "  - change_max_reads / change scope / enable_single_fallback / disable_single_fallback\n"
+            "  - change_repair_origin / remove_existing_action / adjust Explorer focus or max_turns\n"
+            "Forbidden mutations: no task_id or repo matching, no budget/attempt increases, no boundary_case strong interventions (boundary_case is SHADOW ONLY).\n"
+            "EVERY child MUST specify `parent_hash` matching one of the provided parents and produce a NEW `program`.\n\n"
             f"{dsl_ref}\n\n"
             "Respond with JSON ONLY:\n"
             '{"candidates": [\n'

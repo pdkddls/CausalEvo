@@ -61,6 +61,8 @@ ObservationField = Literal[
     "has_issue_example",
     "has_neighbor_test",
     "issue_contract",
+    "has_exact_symbol",
+    "has_editable_span",
 ]
 
 ConditionOp = Literal["eq", "ne", "lt", "le", "gt", "ge"]
@@ -83,6 +85,7 @@ class ConstrainReadsAction(StrictModel):
     op: Literal["constrain_reads"]
     max_reads: Literal[0, 1, 2, 3]
     scope: Literal["anchors", "anchor_files", "unrestricted"]
+    allow_single_fallback: bool = False
 
 
 class RequestEditAction(StrictModel):
@@ -169,7 +172,14 @@ ACTION_STAGE_ORDER: dict[str, int] = {
 }
 
 _BOOL_FIELDS = frozenset(
-    {"target_in_diff", "failure_signature_unchanged", "has_issue_example", "has_neighbor_test"}
+    {
+        "target_in_diff",
+        "failure_signature_unchanged",
+        "has_issue_example",
+        "has_neighbor_test",
+        "has_exact_symbol",
+        "has_editable_span",
+    }
 )
 _INT_FIELDS: dict[str, tuple[int, int]] = {
     "attempt": (1, 2),
@@ -231,6 +241,8 @@ class Observation:
     has_issue_example: bool = False
     has_neighbor_test: bool = False
     issue_contract: IssueContractKind = "unknown"
+    has_exact_symbol: bool = False
+    has_editable_span: bool = False
 
 
 _CMP_OPS = {
@@ -412,6 +424,11 @@ class TaskSkillRuntimeState:
     fired_skills: set[str] = field(default_factory=set)
     evo_fire_count: int = 0
     repro_generation_calls: int = 0
+    fallback_used: bool = False
+    fallback_requested: bool = False
+    fallback_reason: str = ""
+    reads_before_fallback: int = 0
+    reads_after_fallback: int = 0
     intervention_log: list[dict[str, Any]] = field(default_factory=list)
 
 
