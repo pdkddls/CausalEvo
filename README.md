@@ -81,48 +81,16 @@ flowchart LR
 
 ---
 
-## 真实 SWE-bench Verified/Lite 实测结果（`deepseek/deepseek-chat`）
+## 真实仓库端到端验证（SWE-bench 小规模 Demo）
 
-全部实测基于零 Docker 本地 SWE-bench 评测底座（`causalevo/evaluation/swebench_suite.py`），在 5 个真实开源 Python 仓库（`sympy`、`sphinx`、`pylint`、`flask`、`requests`）上构建了 **61 道本地 Gold-Verified 真实任务**（独立 Python 3.10 虚拟环境 + 隔离官方 `FAIL_TO_PASS` 隐藏评测）。
+> **说明**：本项目定位为面向真实代码仓库的**多 Agent 协同与自进化机制工程原型（Demo）**，以下验证聚焦于在真实 SWE-bench Python 仓库（`sympy`、`sphinx`、`pylint`、`flask`、`requests`）上使用真实模型（`deepseek/deepseek-chat`）跑通全链路闭环，不作大规模统计显著性结论。
 
-### 1. Phase 1A & 1B：三方复现审计（`Base / 历史错误补丁 / Gold 补丁`）
-| 审计阶段 | 任务范围 | Base 有效复现率 | 真实错补丁捕获数 | 过度约束（Overspec） | API 花费 | 关键工程决策 |
-|---|---|---:|---:|---:|---:|---|
-| **Phase 1A**（标准复现） | 10 道历史假通过任务 | **90.0%**（`9/10`） | **2/10**（`sphinx-10435`、`sympy-24066`） | `2/10`（`flask-5063`、`pylint-7114`） | `$0.011` | 验证 Base 校准复现可行（6/10 通过 Gold 验证） |
-| **Phase 1B**（`boundary_case` 增量） | 5 道未捕获历史任务 | 80.0%（`4/5`） | **+1/5**（`sphinx-10466`） | `3/5` | `$0.063`* | 累计捕获 **3** 条历史错补丁；因过度约束风险将 `boundary_case` 降级为 `SHADOW ONLY` |
-
-*\*含 5 道配对反事实技能回放（`Static 3/5` vs `Skill 3/5`，`+0/-0` 翻转）。*
-
-### 2. Phase 2：端到端自主自进化与三臂安全治理审计
-冻结切分清单 `split_manifest_r2_frozen.json`（`seed=20261217`，`sha256=fa97903f13dcbf1b`）：**10 道 Train / 8 道 Dev / 16 道独立盲测 Unseen**。
-
-1. **Train 阶段自主变异（10 道任务，Proposer 仅花费 `$0.00278`，零人工提示）**：
-   - LLM Proposer 从 `Static` 与人工种子 `Gen-0` 的对比轨迹卡中，自主诊断出 `Gen-0`（`max_reads=1, allow_single_fallback=False`）造成的上下文饥饿，自动变异生成 **`Gen-1`（`sk_g1_L1_0_df283e09`）**：
-     `HANDOFF_READY ∧ anchor_count >= 1 -> constrain_reads(max_reads=2, scope="anchors", allow_single_fallback=True) + select_evidence(mode="issue_match", top_k=4)`（并同步收紧 L2 失败返工规则 `sk_g1_L2_1_32e5ed88`）。
-   - 顺利通过 `G0` 静态安全校验与 `G1` 历史配对回放验证。
-
-2. **Dev 阶段三臂配对评估（8 道任务，共享 `PreHandoffCheckpoint` 前缀，部署等价成本）**：
-
-| 对照臂 | 官方测试解决数 | 非空 Diff 数 | 共同成功题费用（`n=3`） | 总部署等价费用（`n=8`） | 相对 Static 保守成本比（Guarded） | 核心行为观察 |
-|---|---:|---:|---:|---:|---:|---|
-| **`V3-Static`**（无技能强基线） | **3/8** | 8/8 | `$0.0344` | `$0.1209` | `1.0000x` | 强确定性多 Agent 执行基座 |
-| **`V3-Gen0`**（人工种子父代） | **3/8** | 7/8 | `$0.0404` | `$0.1200` | — | 引入 `+$0.0060` 额外开销与 1 例零编辑退化（`sphinx-9602`） |
-| **`V3-Gen1`**（LLM 自动变异） | **3/8** | 7/8 | **`$0.0343`** | `$0.1229` | **`1.0954x`**（`+9.54%`） | 共同成功题相对 `Gen-0` **降 Token 28.5%、降费 14.9%**；修复 `sphinx-9602` 退化；`pylint-6386` 实测触发单次放行；但在 `flask-5063` 新增 1 例零编辑退化 |
-
-3. **G2 双层治理门禁结论**：
-   - **自进化闭环与父代改进成立**：零提示自主变异不仅可编译可执行，而且在共同成功任务上相对人工父代 `Gen-0` 真实降低了 **28.5% Token 与 14.9% API 费用**，并救回了父代在 `sphinx-9602` 上的零编辑退化。
-   - **三臂对照与防作弊治理捕获核心风险**：引入无技能强基线 `V3-Static` 后发现，`Gen-1` 在成功题上的降本主要抵消了 `Gen-0` 自身引入的开销；同时 `Guarded Cost` 拒绝为 `pallets__flask-5063` 的低成本零编辑失败记降本功，拉出 `7.93 pp` 虚假降本缺口（`1.0954x` vs 原始均值 `1.0161x`）。
-   - **自动治理动作**：G2 门禁自动输出 **`REJECT_SAFETY`（`promoted=False`）**，拒绝候选上线、生产默认保持 `V3-Static`，并完整保护了 **16 道独立 Unseen 测试任务**（原定 `$1.50` Phase 2 预算仅消耗 `~$0.624`）。
-
-### 3. 完整迭代实验账本（`v1 -> v2 -> v3`）
-| 阶段 | 核心架构演进 | 真实 SWE-bench 评测规模 | 核心验证结果 | API 花费 |
-|---|---|---|---|---:|
-| **v1 Pilot** | 3 角色 MCP + 依赖图 v2 + IPS 检查点回滚 | 20 题（5 个严格不相交仓库） | `R5` 唯一恢复上游零编辑失败 `sphinx-11445`；暴露 `50%` 公共验证器假恢复瓶颈 | `$1.184`* |
-| **v2 Fused** | 动作族 Dirichlet 进化 + 两级验证门禁 + 3×2 因果矩阵 | 21 题（3 个不相交仓库） | Held-out 各臂打平（恢复率 `33.33%`，E2E `66.67%`）；Dev 门禁拦截噪声漂移（策略变更 `0%`） | `$0.421` |
-| **v3 Phase 1A+1B** | `EvidencePacket` + Base 校准复现 + ECA 技能 DSL | 15 道历史审计题 + 5 道配对回放 | Base 有效复现 `90%`；累计捕获 `3` 条历史错补丁；`boundary_case` 降级为影子模式 | `$0.074` |
-| **v3 Phase 2** | 自主 LLM Proposer + 三臂共享前缀回放 + `G0/G1/G2` 门禁 | 10 Train + 8 Dev（16 Unseen 完好隔离） | `Gen-1` 相对 `Gen-0` 成功题降 Token `28.5%` / 降费 `14.9%`；G2 捕获相对 `V3-Static` 的 `+9.54%` 保守成本与新退化并自动拒晋 | `$0.624` |
-
-*\*为 v1 完整 cross-repo pilot（`swebench_live_v2`）；另有 v1 B1 摸底轮次花费 `$0.334`。*
+- **零 Docker 本地真实评测底座**：基于本地裸 Git 镜像与独立 Python 3.10 虚拟环境，在 5 个开源 Python 仓库上完成 **61 道本地 Gold-Verified 任务**的环境隔离与官方 `FAIL_TO_PASS` 隐藏评测接入。
+- **多 Agent 协同与复现闭环验证**：完整跑通 `Explorer -> EvidencePacket -> ReproBuilder -> Patcher -> Verifier` 协同链路及 Bare Git 检查点分叉回放（通过 `10/10` 一致性不变量，本地恢复延迟 `P50=595ms`）；Base 校准复现机制达到 `90%` 有效复现率，并在审计中定位出边界测试过度约束风险后将其降级为 `SHADOW ONLY` 影子模式。
+- **自进化变异与安全门禁闭环验证**：端到端跑通 `Contrastive Trace Cards -> 自主 LLM Proposer 变异 -> G0 静态校验 -> G1 配对回放 -> G2 安全门禁`：
+  - LLM Proposer 在零人工提示下自主诊断出人工种子 `max_reads=1` 导致的上下文饥饿问题，自动生成可执行 ECA 技能 `Gen-1`（`HANDOFF_READY ∧ anchor_count >= 1 -> constrain_reads(max_reads=2, scope="anchors", allow_single_fallback=True)`）并同步收紧 L2 失败返工规则；
+  - 运行时成功触发单次放行回退（`allow_single_fallback`）与受控原语执行；同时 `Guarded Cost` 与 G2 双层安全门禁在检测到边界零编辑退化后自动拦截上线（`REJECT_SAFETY`）并保护独立 Unseen 测试集，验证了“防负进化”安全治理机制的真实可用性。
+- **零成本可复现工程验证**：全仓库包含 **17 个测试模块、63 项自动化单元测试与回归门禁测试**，不依赖外部 API 即可在本地完整验证架构、DSL、检查点回放与门禁逻辑。
 
 ---
 
