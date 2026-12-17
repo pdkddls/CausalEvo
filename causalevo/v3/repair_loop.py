@@ -406,7 +406,7 @@ class V3RepairLoop:
             branch_id="prefix",
             task_id=task_id,
             repo=repo,
-            split=split,  # type: ignore[arg-type]
+            split="val" if split == "dev" else split,  # type: ignore[arg-type]
             mode="v3_shared_explorer_prefix",
             policy_version="policy_independent_prefix",
             status="running",
@@ -545,7 +545,7 @@ class V3RepairLoop:
             branch_id=branch_id,
             task_id=task_id,
             repo=repo,
-            split=split,  # type: ignore[arg-type]
+            split="val" if split == "dev" else split,  # type: ignore[arg-type]
             mode=f"v3_{arm}",
             policy_version=self.registry.registry_version,
             status="running",

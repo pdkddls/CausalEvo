@@ -168,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--unseen-protected-usd", type=float, default=0.864)
     parser.add_argument("--per-task-cap-usd", type=float, default=0.045)
     parser.add_argument("--dev-only", action="store_true", help="Stop after Train + Gen-1 + Dev G2 gate without touching Unseen.")
+    parser.add_argument("--dev-from-registry", type=Path, default=None, help="Skip Train/Proposer/G1, load frozen Gen-1 registry JSON, and run ONLY Dev 8-task 3-arm G2 (plus Unseen unless --dev-only).")
+    parser.add_argument("--prior-dev-spend-usd", type=float, default=0.0, help="Already-spent Train/Proposer/G1 USD when resuming via --dev-from-registry.")
     parser.add_argument("--unseen-only", type=Path, default=None, help="Load a frozen Gen-1 registry JSON from --dev-only and run ONLY Unseen 16-task 3-arm G3.")
     parser.add_argument("--force-unseen-diagnostic", action="store_true", help="Run Unseen even if Dev G2 fails (clearly labeled diagnostic).")
     args = parser.parse_args(argv)
@@ -190,6 +192,8 @@ def main(argv: list[str] | None = None) -> int:
         unseen_protected_usd=to_decimal(f"{args.unseen_protected_usd:.4f}"),
         proposer_cap_usd=Decimal("0.040"),
     )
+    if args.prior_dev_spend_usd > 0:
+        guard.settle("dev_train", Decimal("0"), to_decimal(f"{args.prior_dev_spend_usd:.6f}"))
 
     all_swe = {
         t.task_id: t
@@ -234,6 +238,15 @@ def main(argv: list[str] | None = None) -> int:
 
         best_gen1_reg, _ = load_frozen_registry(args.unseen_only)
         print(f"[UNSEEN-ONLY RESUME] loaded Gen-1 registry {args.unseen_only} ({len(best_gen1_reg.skills)} skills)", flush=True)
+    elif args.dev_from_registry is not None:
+        from causalevo.v3.gates import load_frozen_registry
+
+        best_gen1_reg, _ = load_frozen_registry(args.dev_from_registry)
+        print(
+            f"[DEV-RESUME] loaded Gen-1 registry {args.dev_from_registry} ({len(best_gen1_reg.skills)} skills) "
+            f"prior_dev_spend=${args.prior_dev_spend_usd:.4f}",
+            flush=True,
+        )
     else:
         # =========================================================================
         # STAGE 1: TRAIN (10 tasks, shared Pre-Handoff Explorer prefix, Static vs Gen-0)
@@ -460,98 +473,99 @@ def main(argv: list[str] | None = None) -> int:
                 json.dumps(reg_payload, indent=2, ensure_ascii=False), encoding="utf-8"
             )
 
-        # =========================================================================
-        # STAGE 3: DEV (8 tasks, shared Pre-Handoff Explorer prefix, 3-arm Static/Gen0/Gen1 -> G2)
-        # =========================================================================
-        if best_gen1_reg is not None:
-            gen1_loop = V3RepairLoop(
-                store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=best_gen1_reg
+    # =========================================================================
+    # STAGE 3: DEV (8 tasks, shared Pre-Handoff Explorer prefix, 3-arm Static/Gen0/Gen1 -> G2)
+    # =========================================================================
+    if args.unseen_only is None and best_gen1_reg is not None:
+        gen1_loop = V3RepairLoop(
+            store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=best_gen1_reg
+        )
+        dev_s_arms: list[ArmEvaluationRecord] = []
+        dev_g0_arms: list[ArmEvaluationRecord] = []
+        dev_g1_arms: list[ArmEvaluationRecord] = []
+        dev_elig_map: dict[str, bool] = {}
+
+        for tid in dev_ids:
+            if tid not in all_swe:
+                continue
+            if not guard.can_reserve("dev_train", Decimal("0.045")):
+                print(f"  [BUDGET GUARD] stopping Dev before {tid} to protect Unseen compartment!", flush=True)
+                break
+            swe = all_swe[tid]
+            mat = materialize_swebench_task(swe, args.output_dir / "workspaces", reuse_existing=True)
+
+            r_pre = _safe_reserve("dev_train", Decimal("0.010"))
+            prefix_ckpt = static_loop.run_explorer_prefix(
+                task_id=tid,
+                repo=swe.repo,
+                issue_prompt=swe.issue_prompt,
+                base_repo_dir=mat.repo_dir,
+                explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
+                split="val",
+                model_config_hash=cfg_llm.model_name,
+                python_executable=str(mat.python_executable) if mat.python_executable else None,
+                pythonpath_sub=mat.pythonpath_sub,
             )
-            dev_s_arms: list[ArmEvaluationRecord] = []
-            dev_g0_arms: list[ArmEvaluationRecord] = []
-            dev_g1_arms: list[ArmEvaluationRecord] = []
-            dev_elig_map: dict[str, bool] = {}
+            guard.settle("dev_train", r_pre, prefix_ckpt.prefix_cost_usd)
+            dual_ledger.record_shared_prefix(tid, prefix_ckpt.prefix_cost_usd)
+            dev_elig_map[tid] = prefix_ckpt.domain_eligible
 
-            for tid in dev_ids:
-                if tid not in all_swe:
-                    continue
-                if not guard.can_reserve("dev_train", Decimal("0.045")):
-                    print(f"  [BUDGET GUARD] stopping Dev before {tid} to protect Unseen compartment!", flush=True)
-                    break
-                swe = all_swe[tid]
-                mat = materialize_swebench_task(swe, args.output_dir / "workspaces", reuse_existing=True)
-
-                r_pre = _safe_reserve("dev_train", Decimal("0.010"))
-                prefix_ckpt = static_loop.run_explorer_prefix(
+            arms_order = ["static", "gen0", "gen1"]
+            rng.shuffle(arms_order)
+            rmap: dict[str, V3TaskRunOutcome] = {}
+            for ak in arms_order:
+                lp = static_loop if ak == "static" else (gen0_loop if ak == "gen0" else gen1_loop)
+                r_a = _safe_reserve("dev_train", Decimal("0.018"))
+                out = lp.run_task(
                     task_id=tid,
                     repo=swe.repo,
                     issue_prompt=swe.issue_prompt,
                     base_repo_dir=mat.repo_dir,
                     explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-                    split="dev",
-                    model_config_hash=cfg_llm.model_name,
+                    patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
+                    verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
+                    repro_llm_client=client,
+                    hidden_eval_fn=mat.hidden_eval_fn,
+                    split="val",
+                    arm_override=f"V3_{ak}",
+                    pre_handoff_checkpoint=prefix_ckpt,
                     python_executable=str(mat.python_executable) if mat.python_executable else None,
                     pythonpath_sub=mat.pythonpath_sub,
                 )
-                guard.settle("dev_train", r_pre, prefix_ckpt.prefix_cost_usd)
-                dual_ledger.record_shared_prefix(tid, prefix_ckpt.prefix_cost_usd)
-                dev_elig_map[tid] = prefix_ckpt.domain_eligible
+                guard.settle("dev_train", r_a, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                dual_ledger.record_shared_branch(tid, ak, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                rmap[ak] = out
 
-                arms_order = ["static", "gen0", "gen1"]
-                rng.shuffle(arms_order)
-                rmap: dict[str, V3TaskRunOutcome] = {}
-                for ak in arms_order:
-                    lp = static_loop if ak == "static" else (gen0_loop if ak == "gen0" else gen1_loop)
-                    r_a = _safe_reserve("dev_train", Decimal("0.018"))
-                    out = lp.run_task(
-                        task_id=tid,
-                        repo=swe.repo,
-                        issue_prompt=swe.issue_prompt,
-                        base_repo_dir=mat.repo_dir,
-                        explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-                        patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
-                        verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
-                        repro_llm_client=client,
-                        hidden_eval_fn=mat.hidden_eval_fn,
-                        split="dev",
-                        arm_override=f"V3_{ak}",
-                        pre_handoff_checkpoint=prefix_ckpt,
-                        python_executable=str(mat.python_executable) if mat.python_executable else None,
-                        pythonpath_sub=mat.pythonpath_sub,
-                    )
-                    guard.settle("dev_train", r_a, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-                    dual_ledger.record_shared_branch(tid, ak, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-                    rmap[ak] = out
-
-                dev_s_arms.append(rmap["static"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-                dev_g0_arms.append(rmap["gen0"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-                dev_g1_arms.append(rmap["gen1"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-                dev_rows.append(
-                    {
-                        "task_id": tid,
-                        "eligible": prefix_ckpt.domain_eligible,
-                        "static": rmap["static"].to_summary_dict(),
-                        "gen0": rmap["gen0"].to_summary_dict(),
-                        "gen1": rmap["gen1"].to_summary_dict(),
-                    }
-                )
-                print(
-                    f"  [DEV] {tid:24s} S({rmap['static'].resolved}/${rmap['static'].cost_usd:.4f}) "
-                    f"G0({rmap['gen0'].resolved}/${rmap['gen0'].cost_usd:.4f}) "
-                    f"G1({rmap['gen1'].resolved}/${rmap['gen1'].cost_usd:.4f}) phys=${float(dual_ledger.physical_spend_usd):.4f}",
-                    flush=True,
-                )
-
-            g2_decision = evaluate_r2_triplet_promotion(
-                dev_s_arms,
-                dev_g0_arms,
-                dev_g1_arms,
-                stage_cfg=G2_FROZEN_R2,
-                evo_cfg=EVOLUTION_GATE_FROZEN_R2,
-                shared_eligible_by_task=dev_elig_map,
-                eligibility_valid=True,
+            dev_s_arms.append(rmap["static"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+            dev_g0_arms.append(rmap["gen0"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+            dev_g1_arms.append(rmap["gen1"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+            dev_rows.append(
+                {
+                    "task_id": tid,
+                    "eligible": prefix_ckpt.domain_eligible,
+                    "static": rmap["static"].to_summary_dict(),
+                    "gen0": rmap["gen0"].to_summary_dict(),
+                    "gen1": rmap["gen1"].to_summary_dict(),
+                }
             )
-            print(f"[G2 DEV VERDICT] {g2_decision.verdict} (sys={g2_decision.system_verdict}, evo={g2_decision.evolution_verdict})", flush=True)
+            print(
+                f"  [DEV] {tid:24s} S({rmap['static'].resolved}/{rmap['static'].diff_nonempty}/${rmap['static'].cost_usd:.4f}) "
+                f"G0({rmap['gen0'].resolved}/{rmap['gen0'].diff_nonempty}/${rmap['gen0'].cost_usd:.4f}) "
+                f"G1({rmap['gen1'].resolved}/{rmap['gen1'].diff_nonempty}/fb={rmap['gen1'].fallback_used}/${rmap['gen1'].cost_usd:.4f}) "
+                f"dev_phys=${float(dual_ledger.physical_spend_usd):.4f}",
+                flush=True,
+            )
+
+        g2_decision = evaluate_r2_triplet_promotion(
+            dev_s_arms,
+            dev_g0_arms,
+            dev_g1_arms,
+            stage_cfg=G2_FROZEN_R2,
+            evo_cfg=EVOLUTION_GATE_FROZEN_R2,
+            shared_eligible_by_task=dev_elig_map,
+            eligibility_valid=True,
+        )
+        print(f"[G2 DEV VERDICT] {g2_decision.verdict} (sys={g2_decision.system_verdict}, evo={g2_decision.evolution_verdict})", flush=True)
 
     # =========================================================================
     # STAGE 4: UNSEEN (16 fresh tasks, 100% independent end-to-end 3-arm -> G3)
