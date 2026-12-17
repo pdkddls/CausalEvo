@@ -144,6 +144,7 @@ def load_verified_swebench_tasks(
     repo_splits: dict[str, Literal["train", "dev", "heldout"]] | None = None,
     max_per_split: dict[str, int] | None = None,
     instance_ids: set[str] | None = None,
+    exclude_instance_ids: set[str] | None = None,
 ) -> list[SWEBenchTask]:
     """Load empirically verified local SWE-bench tasks with strict 3-way repository disjointness."""
     mpath = Path(manifest_path)
@@ -159,6 +160,8 @@ def load_verified_swebench_tasks(
         iid = str(item["instance_id"])
         repo = str(item["repo"])
         if instance_ids is not None and iid not in instance_ids:
+            continue
+        if exclude_instance_ids is not None and iid in exclude_instance_ids:
             continue
         if repo not in splits:
             continue

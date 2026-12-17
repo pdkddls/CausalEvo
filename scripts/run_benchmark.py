@@ -292,6 +292,12 @@ def main(argv: list[str] | None = None) -> int:
     )
     parser.add_argument("--v2-beta", type=float, default=0.1)
     parser.add_argument("--v2-min-train-tasks", type=int, default=5)
+    parser.add_argument(
+        "--exclude-tasks-from-db",
+        type=Path,
+        default=None,
+        help="Optional SQLite DB path whose already-used B1 task_ids should be excluded (for fresh untouched evaluation).",
+    )
     args = parser.parse_args(argv)
 
     # Reject explicit flag conflicts (P0: `--mode simulated --live-smoke` must NEVER hit real APIs!)
@@ -371,11 +377,19 @@ def main(argv: list[str] | None = None) -> int:
                 if "=" in tok:
                     sk, sv = tok.split("=", 1)
                     caps[sk.strip()] = int(sv.strip())
+        exclude_ids: set[str] | None = None
+        if args.exclude_tasks_from_db is not None and args.exclude_tasks_from_db.exists():
+            from causalevo.memory.store import SQLiteStore as _ExStore
+
+            ex_store = _ExStore(args.exclude_tasks_from_db)
+            exclude_ids = {r.task_id for r in ex_store.list_runs() if r.branch_id == "main"}
+            print(f"[SWEBENCH SUITE] excluding {len(exclude_ids)} previously used task_ids", flush=True)
         tasks_arg = load_verified_swebench_tasks(
             manifest_path=args.swebench_manifest,
             mirror_root=args.swebench_mirrors,
             env_root=args.swebench_envs,
             max_per_split=caps,
+            exclude_instance_ids=exclude_ids,
         )
         if not tasks_arg:
             print("[CLI ERROR] No verified SWE-bench tasks loaded from manifest.", file=sys.stderr)
@@ -384,8 +398,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[SWEBENCH SUITE] loaded {len(tasks_arg)} verified tasks across splits", flush=True)
 
     if args.v2:
-        v2_usd = args.max_extra_cost_usd if args.max_extra_cost_usd != 0.05 else 0.040
-        v2_tok = args.max_extra_tokens if args.max_extra_tokens != 25_000 else 160_000
+        v2_usd = args.max_extra_cost_usd if args.max_extra_cost_usd != 0.05 else 0.045
+        v2_tok = args.max_extra_tokens if args.max_extra_tokens != 25_000 else 250_000
         v2_runner = CausalEvoV2Runner(
             output_dir=args.output_dir,
             mode=eff_mode,  # type: ignore[arg-type]

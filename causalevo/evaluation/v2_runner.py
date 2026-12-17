@@ -361,11 +361,35 @@ class CausalEvoV2Runner:
             return self._frozen_repros[task.task_id]
         repro: FrozenReproScript | None = None
         if self.mode == "live" and self.llm_client is not None:
+            self._check_global_cap(f"repro:{task.task_id}")
             repro = generate_frozen_repro_script_llm(
                 llm_client=self.llm_client,
                 issue_prompt=task.issue_prompt,
                 base_repo_dir=base_repo_dir,
+                budget_ledger=self.budget,
                 max_cost_usd=self.budget_split.verify_reserve_usd,
+            )
+            if repro is not None and (repro.generation_cost_usd > 0.0 or repro.generation_tokens > 0):
+                self.budget.record(
+                    run_id=f"repro_{task.task_id}",
+                    root_run_id=f"repro_{task.task_id}",
+                    branch_id="repro",
+                    step_idx=0,
+                    role="verifier",
+                    phase="eval",
+                    model_name=self.llm_client.config.model_name,
+                    input_tokens=repro.generation_tokens,
+                    output_tokens=0,
+                    reported_cost_usd=repro.generation_cost_usd,
+                    enforce_limit=False,
+                )
+                self.ledger.physical_api_spend_usd += repro.generation_cost_usd
+                self.ledger.physical_api_tokens += repro.generation_tokens
+            print(
+                f"[V2 REPRO] {task.task_id:26s} frozen={repro is not None} "
+                f"usd=${(repro.generation_cost_usd if repro else 0.0):.5f} "
+                f"cum_usd=${self.store.total_spent_usd():.5f}",
+                flush=True,
             )
         self._frozen_repros[task.task_id] = repro
         return repro
@@ -457,6 +481,22 @@ class CausalEvoV2Runner:
                 split=db_split,
                 hidden_eval_fn=mat.hidden_eval_fn,
             )
+            if res.run_record.status == "error":
+                err_detail = str(res.run_record.metadata.get("error", ""))
+                if any(
+                    tok in err_detail
+                    for tok in ("URLError", "SSLError", "SSLEOFError", "LLMHTTPError", "TimeoutError")
+                ):
+                    raise RuntimeError(
+                        f"Transport error during B1 for {task.task_id}: {err_detail}"
+                    )
+            if self.mode == "live":
+                print(
+                    f"[V2 B1 {task.split:7s}] {task.task_id:26s} status={res.run_record.status:16s} "
+                    f"hidden={res.hidden_eval_passed} tok={res.budget_summary.total_tokens:6d} "
+                    f"usd=${res.budget_summary.model_cost_usd:.5f} cum_usd=${self.store.total_spent_usd():.5f}",
+                    flush=True,
+                )
             if not res.run_record.resolved:
                 ckpts = self.store.list_checkpoints(res.run_record.run_id)
                 if not ckpts:
@@ -622,7 +662,7 @@ class CausalEvoV2Runner:
                 method=method_tag,
                 logical_cost_usd=verdict.verification_cost_usd,
                 logical_tokens=verdict.verification_tokens,
-                cache_hit=False,
+                cache_hit=True,
             )
             return cached_exec, verdict, True
 
@@ -767,8 +807,16 @@ class CausalEvoV2Runner:
             method=method_tag,
             logical_cost_usd=verdict.verification_cost_usd,
             logical_tokens=verdict.verification_tokens,
-            cache_hit=False,
+            cache_hit=True,
         )
+        if self.mode == "live":
+            print(
+                f"[V2 ACT {method_tag:16s}] {task.task_id:24s} {action_family[:2]}(r{replicate_id}) "
+                f"v={verdict.status:14s}({verdict.reason_code[:22]}) hid={entry.hidden_eval_passed} "
+                f"tok={entry.logical_tokens:6d} usd=${entry.logical_cost_usd:.5f} "
+                f"cum_usd=${self.store.total_spent_usd():.5f}",
+                flush=True,
+            )
         return entry, verdict, False
 
     def run_method_on_task(

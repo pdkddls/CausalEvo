@@ -798,7 +798,8 @@ def generate_frozen_repro_script_llm(
     llm_client: Any,
     issue_prompt: str,
     base_repo_dir: Path,
-    max_cost_usd: float = 0.004,
+    budget_ledger: Any | None = None,
+    max_cost_usd: float = 0.005,
 ) -> FrozenReproScript | None:
     """Generate a single frozen minimal repro script strictly from public Issue + Base repo layout.
 
@@ -807,6 +808,8 @@ def generate_frozen_repro_script_llm(
     - Runs ONCE per task BEFORE any recovery candidate executes and is frozen by SHA-256.
     - Returns None safely if generation fails, exceeds budget, or produces invalid syntax.
     """
+    import json
+
     top_entries = sorted(
         p.name for p in base_repo_dir.iterdir() if not p.name.startswith(".") and p.name != "__pycache__"
     )[:40]
@@ -825,22 +828,48 @@ def generate_frozen_repro_script_llm(
         f"Public Issue Description:\n{issue_prompt[:3500]}"
     )
     try:
-        resp = llm_client.chat_json(
+        resp = llm_client.complete(
             messages=[
                 {"role": "system", "content": sys_msg},
                 {"role": "user", "content": user_msg},
             ],
+            json_mode=True,
             max_tokens=700,
         )
     except Exception:
         return None
 
-    cost = float(getattr(resp, "cost_usd", 0.0) or 0.0)
-    tokens = int(getattr(resp, "input_tokens", 0) or 0) + int(getattr(resp, "output_tokens", 0) or 0)
+    in_tok = int(getattr(resp, "input_tokens", 0) or 0)
+    cached_tok = int(getattr(resp, "cached_input_tokens", 0) or 0)
+    out_tok = int(getattr(resp, "output_tokens", 0) or 0)
+    tokens = in_tok + out_tok
+
+    cost = getattr(resp, "reported_cost_usd", None)
+    if cost is None:
+        model_name = getattr(getattr(llm_client, "config", None), "model_name", "")
+        if budget_ledger is not None and model_name:
+            try:
+                cost = float(
+                    budget_ledger.estimate_cost_usd(model_name, in_tok, cached_tok, out_tok)
+                )
+            except Exception:
+                cost = 0.0
+        else:
+            cost = 0.0
+    cost = float(cost)
     if cost > max_cost_usd * 2.5:
         return None
 
-    parsed = getattr(resp, "parsed_json", None) or {}
+    raw_content = str(getattr(resp, "content", "") or "").strip()
+    if raw_content.startswith("```"):
+        raw_content = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_content, flags=re.DOTALL).strip()
+    try:
+        parsed = json.loads(raw_content)
+    except Exception:
+        return None
+    if not isinstance(parsed, dict):
+        return None
+
     code = str(parsed.get("script", "") or "").strip()
     if not code or "assert" not in code:
         return None
@@ -854,7 +883,7 @@ def generate_frozen_repro_script_llm(
 
     return FrozenReproScript.from_code(
         code,
-        generation_cost_usd=cost,
+        generation_cost_usd=round(cost, 8),
         generation_tokens=tokens,
         source="llm_public_issue_frozen",
     )
