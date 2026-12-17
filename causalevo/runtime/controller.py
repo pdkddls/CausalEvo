@@ -99,26 +99,6 @@ def _enforce_verifier_test_proof(
         )
 
     art_sha = verdict.test_output_artifact_sha256 or last_pytest_artifact_sha
-    if (verdict.decision == "pass" or verdict.tests_passed) and not has_nonempty_diff:
-        tags = sorted(set([*verdict.symptom_tags, "EMPTY_PATCH_DIFF"]))
-        return verdict.model_copy(
-            update={
-                "decision": "retry",
-                "tests_passed": False,
-                "test_returncode": last_pytest_rc,
-                "test_output_artifact_sha256": art_sha,
-                "blocking_issues": [
-                    *verdict.blocking_issues,
-                    "Candidate workspace has an empty git diff; cannot declare pass with zero code edits.",
-                ],
-                "failure_diagnosis": (
-                    verdict.failure_diagnosis
-                    or "Rejected empty-diff pass claim: Patcher produced zero source edits."
-                ),
-                "symptom_tags": tags,
-            }
-        )
-
     if (verdict.decision == "pass" or verdict.tests_passed) and not observed_pytest_pass:
         tags = sorted(set([*verdict.symptom_tags, "UNVERIFIED_PASS_CLAIM"]))
         return verdict.model_copy(
@@ -134,6 +114,26 @@ def _enforce_verifier_test_proof(
                 "failure_diagnosis": (
                     verdict.failure_diagnosis
                     or "Rejected unverified pass claim: no passing run_pytest tool call recorded."
+                ),
+                "symptom_tags": tags,
+            }
+        )
+
+    if (verdict.decision == "pass" or verdict.tests_passed) and not has_nonempty_diff:
+        tags = sorted(set([*verdict.symptom_tags, "EMPTY_PATCH_DIFF"]))
+        return verdict.model_copy(
+            update={
+                "decision": "retry",
+                "tests_passed": False,
+                "test_returncode": last_pytest_rc,
+                "test_output_artifact_sha256": art_sha,
+                "blocking_issues": [
+                    *verdict.blocking_issues,
+                    "Candidate workspace has an empty git diff; cannot declare pass with zero code edits.",
+                ],
+                "failure_diagnosis": (
+                    verdict.failure_diagnosis
+                    or "Rejected empty-diff pass claim: Patcher produced zero source edits."
                 ),
                 "symptom_tags": tags,
             }
