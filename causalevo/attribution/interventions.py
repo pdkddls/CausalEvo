@@ -40,6 +40,48 @@ ROLE_INTERVENTION_TEMPLATES: dict[str, dict[str, str]] = {
     },
 }
 
+A2_TEMPLATE_VERSION = "a2_objective_failure_aware_v2"
+
+
+def build_objective_failure_summary(
+    *,
+    has_effective_write: bool,
+    multi_write_edits: bool,
+    repeated_files: list[str],
+    failure_cause: str,
+    last_public_error_summary: str = "",
+    max_chars: int = 900,
+) -> str:
+    """Build a strictly objective, bounded-length A2 failure summary (ZERO prior subjective CoT).
+
+    Contract (Codex v2):
+    - Contains ONLY auditable tool/state facts from the prior failed run.
+    - Never inherits prior root-cause speculation, rejected patches, or hidden test details.
+    """
+    facts: list[str] = [
+        f"- Prior attempt produced effective source diff: {'yes' if has_effective_write else 'no'}",
+        f"- Prior attempt failure category: {failure_cause}",
+    ]
+    if multi_write_edits:
+        facts.append("- Prior attempt made multiple source edits without passing verification.")
+    if repeated_files:
+        short_files = ", ".join(repeated_files[:4])
+        facts.append(f"- Files repeatedly inspected in prior attempt (avoid looping): {short_files}")
+    if last_public_error_summary.strip():
+        clean_err = " ".join(last_public_error_summary.strip().split())[:220]
+        facts.append(f"- Last public test/tool failure excerpt: {clean_err}")
+
+    body = (
+        "Previous attempt objective facts (do NOT assume prior conclusions were right):\n"
+        + "\n".join(facts)
+        + "\n\nRequired execution checklist:\n"
+        "1. Quickly locate the minimal responsible source implementation without looping on the same files.\n"
+        "2. Establish a minimal observable reproduction or targeted existing test check.\n"
+        "3. Apply a minimal localized source fix before budget runs low.\n"
+        "4. Run targeted pytest checks and confirm zero regressions."
+    )
+    return body[:max_chars]
+
 
 class InterventionPromptWrapper:
     """Wraps a base RolePolicy to prepend a role-specific Oracle-free intervention instruction on first turn.

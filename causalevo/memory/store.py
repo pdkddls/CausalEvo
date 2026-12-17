@@ -7,6 +7,9 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from causalevo.core.schemas import (
+    ActionEvaluationCacheEntry,
+    ActionExecutionCacheEntry,
+    ActionPolicyRevision,
     BudgetEntry,
     Checkpoint,
     MCPAuditRecord,
@@ -154,6 +157,36 @@ CREATE TABLE IF NOT EXISTS tool_edges (
     payload_json TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_tool_edges_run ON tool_edges(run_id, branch_id, step_idx);
+
+CREATE TABLE IF NOT EXISTS action_execution_cache (
+    execution_key TEXT PRIMARY KEY,
+    task_id TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    replicate_id INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_exec_cache_task ON action_execution_cache(task_id, replicate_id);
+
+CREATE TABLE IF NOT EXISTS action_evaluation_cache (
+    evaluation_key TEXT PRIMARY KEY,
+    execution_key TEXT NOT NULL,
+    verifier_version TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_eval_cache_exec ON action_evaluation_cache(execution_key);
+
+CREATE TABLE IF NOT EXISTS action_policy_revisions (
+    policy_version TEXT PRIMARY KEY,
+    parent_policy_version TEXT,
+    policy_hash TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    payload_json TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS ux_one_active_action_policy
+    ON action_policy_revisions(is_active) WHERE is_active = 1;
 """
 
 
@@ -169,6 +202,9 @@ class SQLiteStore:
         "policy_snapshots",
         "mcp_audit",
         "tool_edges",
+        "action_execution_cache",
+        "action_evaluation_cache",
+        "action_policy_revisions",
     }
 
     def __init__(self, db_path: str | Path) -> None:
@@ -692,6 +728,107 @@ class SQLiteStore:
                 "SELECT COALESCE(SUM(model_cost_usd), 0.0) AS total_usd FROM budget_ledger"
             ).fetchone()
             return float(row["total_usd"]) if row is not None else 0.0
+
+    # --- v2: Split Action Execution & Evaluation Caches ---
+    def get_cached_execution(self, execution_key: str) -> ActionExecutionCacheEntry | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM action_execution_cache WHERE execution_key = ?",
+                (execution_key,),
+            ).fetchone()
+            return ActionExecutionCacheEntry.model_validate_json(row["payload_json"]) if row else None
+
+    def save_cached_execution(self, entry: ActionExecutionCacheEntry) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO action_execution_cache
+                (execution_key, task_id, repo, replicate_id, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.execution_key,
+                    entry.task_id,
+                    entry.repo,
+                    int(entry.replicate_id),
+                    entry.created_at,
+                    entry.model_dump_json(),
+                ),
+            )
+
+    def get_cached_evaluation(self, evaluation_key: str) -> ActionEvaluationCacheEntry | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM action_evaluation_cache WHERE evaluation_key = ?",
+                (evaluation_key,),
+            ).fetchone()
+            return ActionEvaluationCacheEntry.model_validate_json(row["payload_json"]) if row else None
+
+    def save_cached_evaluation(self, entry: ActionEvaluationCacheEntry) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO action_evaluation_cache
+                (evaluation_key, execution_key, verifier_version, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    entry.evaluation_key,
+                    entry.execution_key,
+                    entry.verifier_version,
+                    entry.created_at,
+                    entry.model_dump_json(),
+                ),
+            )
+
+    # --- v2: Auditable Action Policy Revisions ---
+    def save_action_policy_revision(
+        self,
+        revision: ActionPolicyRevision,
+        *,
+        activate: bool = False,
+    ) -> None:
+        with self._connect() as conn:
+            if activate:
+                conn.execute("UPDATE action_policy_revisions SET is_active = 0 WHERE is_active = 1")
+            stored = revision.model_copy(update={"is_active": bool(activate)})
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO action_policy_revisions
+                (policy_version, parent_policy_version, policy_hash, is_active, created_at, payload_json)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    stored.policy_version,
+                    stored.parent_policy_version,
+                    stored.policy_hash,
+                    int(stored.is_active),
+                    stored.created_at,
+                    stored.model_dump_json(),
+                ),
+            )
+
+    def get_action_policy_revision(self, policy_version: str) -> ActionPolicyRevision | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM action_policy_revisions WHERE policy_version = ?",
+                (policy_version,),
+            ).fetchone()
+            return ActionPolicyRevision.model_validate_json(row["payload_json"]) if row else None
+
+    def get_active_action_policy_revision(self) -> ActionPolicyRevision | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT payload_json FROM action_policy_revisions WHERE is_active = 1 LIMIT 1"
+            ).fetchone()
+            return ActionPolicyRevision.model_validate_json(row["payload_json"]) if row else None
+
+    def list_action_policy_revisions(self) -> list[ActionPolicyRevision]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT payload_json FROM action_policy_revisions ORDER BY created_at ASC"
+            ).fetchall()
+            return [ActionPolicyRevision.model_validate_json(r["payload_json"]) for r in rows]
 
     # --- Reproducible JSONL Export ---
     def export_table_jsonl(self, table: str, out_path: str | Path) -> int:

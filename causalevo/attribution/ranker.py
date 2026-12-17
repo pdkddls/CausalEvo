@@ -129,7 +129,10 @@ class LinearPolicyRanker:
         policy: PolicySnapshot | None = None,
         *,
         name: str | None = None,
+        budget_scale_usd: float = 1.0,
     ) -> None:
+        if budget_scale_usd <= 0.0 or not math.isfinite(budget_scale_usd):
+            raise ValueError(f"budget_scale_usd must be finite and > 0, got {budget_scale_usd!r}")
         src = policy or DEFAULT_HEURISTIC_POLICY
         if len(src.feature_names) != len(src.weights):
             raise ValueError(
@@ -153,6 +156,7 @@ class LinearPolicyRanker:
         # Deep-copy to isolate ranker from any external mutation of the PolicySnapshot
         self.policy = src.model_copy(deep=True)
         self.policy_version = self.policy.policy_version
+        self.budget_scale_usd = float(budget_scale_usd)
         self.name = name or (
             "R4_dependency_graph_heuristic"
             if self.policy.policy_type == "heuristic"
@@ -190,10 +194,11 @@ class LinearPolicyRanker:
             else 0.0
         )
         lam = float(self.policy.cost_lambda)
+        norm_cost = c_hat / self.budget_scale_usd
         if self.policy.objective_mode == "recovery_budget":
-            score = p_t - lam * c_hat
+            score = p_t - lam * norm_cost
         elif self.policy.objective_mode == "control_calibrated_lift":
-            score = (p_t - p_c) - lam * c_hat
+            score = (p_t - p_c) - lam * norm_cost
         else:
             raise ValueError(f"Unsupported objective_mode: {self.policy.objective_mode!r}")
 

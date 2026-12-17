@@ -90,6 +90,47 @@ def compute_workspace_fingerprint(repo_dir: Path) -> dict[str, str]:
     return fingerprint
 
 
+def compute_workspace_content_hash(repo_dir: Path) -> str:
+    """Compute exact content hash matching `Checkpoint.workspace_content_hash` without mutating .git/index."""
+    repo = Path(repo_dir).resolve()
+    git_dir = Path(_run_git(["rev-parse", "--absolute-git-dir"], cwd=repo).stdout.decode().strip())
+    real_index = git_dir / "index"
+    with tempfile.TemporaryDirectory(prefix="causalevo_hash_idx_") as tmp_dir:
+        tmp_index = Path(tmp_dir) / "index"
+        if real_index.exists():
+            shutil.copy2(real_index, tmp_index)
+        iso_env = {"GIT_INDEX_FILE": str(tmp_index)}
+        real_index_tree_oid = (
+            _run_git(["write-tree"], cwd=repo, env_override=iso_env).stdout.decode().strip()
+        )
+        _run_git(["add", "-u"], cwd=repo, env_override=iso_env)
+        workspace_tree_oid = (
+            _run_git(["write-tree"], cwd=repo, env_override=iso_env).stdout.decode().strip()
+        )
+
+    untracked_proc = _run_git(["ls-files", "--others", "--exclude-standard", "-z"], cwd=repo)
+    untracked_paths = sorted(
+        p.decode("utf-8", errors="surrogateescape")
+        for p in untracked_proc.stdout.split(b"\x00")
+        if p
+    )
+    h = hashlib.sha256()
+    h.update(workspace_tree_oid.encode())
+    h.update(b"|")
+    h.update(real_index_tree_oid.encode())
+    for rel in untracked_paths:
+        full = repo / rel
+        try:
+            st = os.lstat(full)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            sha = hashlib.sha256(full.read_bytes()).hexdigest()
+            is_exec = int(bool(st.st_mode & stat.S_IXUSR))
+            h.update(f"|{rel}:{sha}:{is_exec}".encode())
+    return h.hexdigest()
+
+
 class CheckpointManager:
     """Constrained Rebuildable Checkpoint engine backed by a persistent bare Git vault.
 

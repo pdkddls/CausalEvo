@@ -371,3 +371,99 @@ class ContextMetrics(BaseModel):
     masked_observations: int = 0
     offloaded_artifacts: int = 0
     recalled_artifacts: int = 0
+
+
+# --- v2: Action-Family Evolution, Split Execution/Eval Cache & Two-Tier Verification ---
+
+
+ActionFamily = Literal["A0_clean_restart", "A1_write_local_repair", "A2_failure_aware_restart"]
+StructuralBucket = Literal["restart_only", "repairable"]
+VerificationStatusV2 = Literal["VERIFIED_PROXY", "UNVERIFIED", "REJECTED"]
+Layer1StatusV2 = Literal["PASS", "INCONCLUSIVE", "REJECTED"]
+DevGateDecisionV2 = Literal["PROMOTE_EXPLORATORY", "INSUFFICIENT_EVIDENCE", "REJECT_DOMINATED"]
+
+
+class VerificationVerdictV2(BaseModel):
+    """Two-tier safe-funnel online verification verdict (zero test_patch leakage)."""
+
+    status: VerificationStatusV2
+    reason_code: str
+    can_early_stop: bool = False
+    layer1_status: Layer1StatusV2 = "INCONCLUSIVE"
+    layer1_details: dict[str, Any] = Field(default_factory=dict)
+    layer2_status: str = "skipped"
+    layer2_details: dict[str, Any] = Field(default_factory=dict)
+    executed_tests_passed: int = 0
+    new_regressions: int = 0
+    verification_cost_usd: float = 0.0
+    verification_tokens: int = 0
+    wall_clock_seconds: float = 0.0
+
+
+class ActionExecutionCacheEntry(BaseModel):
+    """Persisted execution outcome keyed by canonical execution_key (separated from eval cache)."""
+
+    execution_key: str
+    task_id: str
+    repo: str
+    base_commit: str
+    action_family: str  # Metadata only (not key discriminator)
+    checkpoint_id: str
+    checkpoint_state_hash: str
+    workspace_hash: str
+    rendered_messages_hash: str
+    budget_usd_cap: float
+    budget_token_cap: int
+    replicate_id: int
+    run_id: str
+    status: str
+    modified_files: list[str] = Field(default_factory=list)
+    patch_diff: str = ""
+    patch_hash: str = ""
+    logical_cost_usd: float = 0.0
+    logical_tokens: int = 0
+    verifier_public_passed: bool = False
+    observed_pytest_summary: dict[str, Any] = Field(default_factory=dict)
+    hidden_eval_passed: bool | None = None
+    metadata: dict[str, Any] = Field(default_factory=dict)
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ActionEvaluationCacheEntry(BaseModel):
+    """Persisted verification outcome keyed by canonical evaluation_key (independent of execution)."""
+
+    evaluation_key: str
+    execution_key: str
+    candidate_patch_hash: str
+    verifier_version: str
+    frozen_repro_hash: str = ""
+    verdict: VerificationVerdictV2
+    created_at: str = Field(default_factory=utc_now_iso)
+
+
+class ActionPolicyRevision(BaseModel):
+    """Fully auditable v2 self-evolution revision produced by paired counterfactual shrinkage."""
+
+    policy_version: str
+    parent_policy_version: str | None = None
+    parent_policy_hash: str | None = None
+    policy_hash: str
+    experiment_id: str = ""
+    beta: float = 0.1
+    prior_strength: float = 6.0
+    budget_reference_usd: float = 0.04
+    min_tasks: int = 5
+    min_discordant: int = 2
+    min_prob_positive: float = 0.80
+    training_task_ids: list[str] = Field(default_factory=list)
+    training_repos: list[str] = Field(default_factory=list)
+    counterfactual_execution_keys: list[str] = Field(default_factory=list)
+    paired_outcomes: list[dict[str, Any]] = Field(default_factory=list)
+    posterior_statistics: dict[str, Any] = Field(default_factory=dict)
+    old_decisions: dict[str, str] = Field(default_factory=dict)
+    new_decisions: dict[str, str] = Field(default_factory=dict)
+    policy_change_rate: float = 0.0
+    prior_override_count: int = 0
+    dev_gate_result: dict[str, Any] = Field(default_factory=dict)
+    is_active: bool = False
+    created_at: str = Field(default_factory=utc_now_iso)

@@ -20,6 +20,7 @@ from causalevo.evaluation.swebench_suite import (
     load_verified_swebench_tasks,
     materialize_swebench_task,
 )
+from causalevo.evaluation.v2_runner import BudgetSplitV2, CausalEvoV2Runner
 from causalevo.evaluation.task_suite import (
     get_default_benchmark_tasks,
     materialize_task_repo,
@@ -273,6 +274,24 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--lambdas", type=str, default="0.0,2.0,10.0")
     parser.add_argument("--l2-alpha", type=float, default=0.25)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--v2",
+        action="store_true",
+        help="Run Fused CausalEvo v2 3x2 benchmark (Dirichlet-shrunk action-family evolution + two-tier verification + split cache).",
+    )
+    parser.add_argument(
+        "--v2-enable-repro",
+        action="store_true",
+        help="Enable Layer-2 frozen public-issue differential reproducer in --v2 mode.",
+    )
+    parser.add_argument(
+        "--v2-spot-checks",
+        type=int,
+        default=0,
+        help="Number of stratified replicate-0 vs replicate-1 stochasticity spot-checks in --v2 mode.",
+    )
+    parser.add_argument("--v2-beta", type=float, default=0.1)
+    parser.add_argument("--v2-min-train-tasks", type=int, default=5)
     args = parser.parse_args(argv)
 
     # Reject explicit flag conflicts (P0: `--mode simulated --live-smoke` must NEVER hit real APIs!)
@@ -363,6 +382,47 @@ def main(argv: list[str] | None = None) -> int:
             return EXIT_CONFIG_OR_PROTOCOL
         materializer_arg = materialize_swebench_task
         print(f"[SWEBENCH SUITE] loaded {len(tasks_arg)} verified tasks across splits", flush=True)
+
+    if args.v2:
+        v2_usd = args.max_extra_cost_usd if args.max_extra_cost_usd != 0.05 else 0.040
+        v2_tok = args.max_extra_tokens if args.max_extra_tokens != 25_000 else 160_000
+        v2_runner = CausalEvoV2Runner(
+            output_dir=args.output_dir,
+            mode=eff_mode,  # type: ignore[arg-type]
+            llm_client=llm_client,
+            tasks=tasks_arg,
+            task_materializer=materializer_arg,
+            experiment_id=args.experiment_id,
+            budget_split=BudgetSplitV2.from_total(total_usd=v2_usd, total_tokens=v2_tok),
+            max_total_cost_usd=max_total_cost,
+            max_turns_per_role=args.max_turns_per_role,
+            beta=args.v2_beta,
+            min_train_tasks=args.v2_min_train_tasks,
+            enable_layer2_repro=args.v2_enable_repro,
+            reuse_existing_b1=args.reuse_existing_b1,
+            seed=args.seed,
+        )
+        try:
+            v2_rep = v2_runner.run_full_v2_benchmark(n_variance_spot_checks=args.v2_spot_checks)
+        except BudgetExceededError as exc:
+            print(f"[GLOBAL COST STOP-LOSS] {exc}", file=sys.stderr)
+            return EXIT_BUDGET_OR_BILLING
+        print(f"CausalEvo v2 Benchmark completed -> {args.output_dir / 'v2_benchmark_summary.md'}")
+        print(
+            f"Dev Gate: {v2_rep.dev_gate_report['decision']} ({v2_rep.dev_gate_report['reason_code']}) | "
+            f"Active Policy: {v2_rep.active_policy_version} | "
+            f"Physical API Spend: ${v2_rep.cost_accounting['physical_api_spend_usd']:.5f} "
+            f"(cache hits={v2_rep.cost_accounting['cache_hits']})"
+        )
+        for mname in ("R0@1", "R6@1", "R5v2@1", "R0@2", "R6_cascade@2", "R7_evolved@2"):
+            info = v2_rep.heldout_method_summary[mname]
+            print(
+                f"  {mname:16s}  rec={info['n_selected_recovered']}/{info['n_failed_tasks']} "
+                f"({_fmt_opt_pct(info['selected_recovery_rate']):>7s})  "
+                f"frr={_fmt_opt_pct(info['false_recovery_rate']):>7s}  "
+                f"cost={_fmt_opt_usd(info['mean_logical_cost_usd'])}"
+            )
+        return EXIT_OK
 
     runner = CrossRepoBenchmarkRunner(
         output_dir=args.output_dir,
