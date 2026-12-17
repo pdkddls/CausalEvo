@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from typing import Any, Protocol
+from typing import Any, Callable, Protocol
 
 from causalevo.core.schemas import (
     ArtifactHandle,
@@ -148,6 +148,7 @@ class RoleRunner:
         previous_verdict: VerifyVerdict | None = None,
         phase: str = "baseline",
         retry_increment_on_first_step: int = 0,
+        on_turn_complete: Callable[[int, list[WorkingTurn]], bool] | None = None,
     ) -> RoleExecutionOutcome:
         rr = root_run_id or run_id
         allowed_tools = self.mcp_proxy.list_allowed_tools(role)
@@ -377,6 +378,8 @@ class RoleRunner:
                 wall_clock_seconds=time.perf_counter() - t0,
                 retry_count=step_retry_inc,
             )
+            if on_turn_complete is not None and on_turn_complete(local_turn, working_turns):
+                break
 
         final_compiled = self.context_compiler.compile(
             role=role,

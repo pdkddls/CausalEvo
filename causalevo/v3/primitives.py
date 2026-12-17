@@ -401,17 +401,20 @@ def execute_repair_ready_suffix(
 
             # 3. Independent deterministic frozen repro execution (runs even if LLM budget hits cap!)
             if diff_text.strip():
-                repro_res = execute_repro_script(
-                    repro.script_code,
-                    work_dir,
-                    allowed_failure_kinds=repro.contract.allowed_failure_kinds,
-                    python_executable=python_executable,
-                    pythonpath_sub=pythonpath_sub,
-                )
-                repro_ok = repro_res.status == "PASSED"
+                if repro.is_valid_base:
+                    repro_res = execute_repro_script(
+                        repro.script_code,
+                        work_dir,
+                        allowed_failure_kinds=repro.contract.allowed_failure_kinds,
+                        python_executable=python_executable,
+                        pythonpath_sub=pythonpath_sub,
+                    )
+                    repro_ok = repro_res.status == "PASSED"
+                else:
+                    repro_ok = None
                 hidden_ok = bool(hidden_eval_fn(work_dir))
             else:
-                repro_ok = False
+                repro_ok = False if repro.is_valid_base else None
                 hidden_ok = False
 
             run_rec.resolved = hidden_ok
@@ -421,14 +424,17 @@ def execute_repair_ready_suffix(
             # Even on budget exhaustion, check if Patcher already produced a valid fix on disk!
             mod_files, diff_text = _deterministic_git_patch(work_dir)
             if diff_text.strip():
-                repro_res = execute_repro_script(
-                    repro.script_code,
-                    work_dir,
-                    allowed_failure_kinds=repro.contract.allowed_failure_kinds,
-                    python_executable=python_executable,
-                    pythonpath_sub=pythonpath_sub,
-                )
-                repro_ok = repro_res.status == "PASSED"
+                if repro.is_valid_base:
+                    repro_res = execute_repro_script(
+                        repro.script_code,
+                        work_dir,
+                        allowed_failure_kinds=repro.contract.allowed_failure_kinds,
+                        python_executable=python_executable,
+                        pythonpath_sub=pythonpath_sub,
+                    )
+                    repro_ok = repro_res.status == "PASSED"
+                else:
+                    repro_ok = None
                 hidden_ok = bool(hidden_eval_fn(work_dir))
             run_rec.resolved = hidden_ok
             run_rec.status = "passed" if hidden_ok else "budget_exhausted"

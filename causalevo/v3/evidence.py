@@ -136,6 +136,77 @@ def attach_code_anchors_to_finding(
     return finding.model_copy(update={"code_anchors": anchors})
 
 
+def select_code_anchors(
+    finding: FindingPacket,
+    *,
+    mode: str = "issue_match",
+    top_k: int = 4,
+    issue_prompt: str = "",
+    failure_stderr: str = "",
+    neighbor_tests: list[str] | None = None,
+) -> FindingPacket:
+    """Deterministically execute `select_evidence(mode, top_k)` over verified code anchors.
+
+    Re-ranks and truncates `finding.code_anchors` without calling any LLM:
+      - `issue_match`: prioritizes anchors whose path/symbol/snippet shares identifiers with `issue_prompt`
+      - `failure_frame`: prioritizes anchors whose path/line/symbol appears in `failure_stderr`
+      - `definition`: prioritizes anchors containing class/def declarations
+      - `call_chain`: prioritizes anchors with call sites/imports referencing other suspected files
+      - `test_neighbor`: prioritizes anchors matching test module names in `neighbor_tests`
+    """
+    anchors = list(finding.code_anchors)
+    if not anchors:
+        return finding
+    k = max(1, min(4, int(top_k)))
+
+    import re
+
+    issue_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", issue_prompt or "")}
+    stderr_lower = (failure_stderr or "").lower()
+    test_stems = {Path(p).stem.replace("test_", "").lower() for p in (neighbor_tests or []) if p}
+    suspected_stems = {Path(p).stem.lower() for p in finding.suspected_files if p}
+
+    def _score(idx_anchor: tuple[int, dict[str, Any]]) -> tuple[float, int]:
+        orig_idx, a = idx_anchor
+        path_l = str(a.get("path", "")).lower()
+        sym_l = str(a.get("symbol", "")).lower()
+        snip = str(a.get("snippet", ""))
+        snip_l = snip.lower()
+        score = 0.0
+
+        if mode == "failure_frame":
+            if path_l and path_l in stderr_lower:
+                score += 10.0
+            elif Path(path_l).name and Path(path_l).name in stderr_lower:
+                score += 6.0
+            if sym_l and sym_l in stderr_lower:
+                score += 4.0
+        elif mode == "definition":
+            score += 3.0 * len(re.findall(r"^\s*\d+\s*\|\s*(?:def|class)\s+", snip, flags=re.MULTILINE))
+            if sym_l:
+                score += 2.0
+        elif mode == "call_chain":
+            score += 2.0 * sum(1 for st in suspected_stems if st and st in snip_l)
+            score += 0.5 * len(re.findall(r"\b[a-z_][a-z0-9_]*\(", snip_l))
+        elif mode == "test_neighbor":
+            if any(st and st in path_l for st in test_stems):
+                score += 8.0
+            if any(st and st in snip_l for st in test_stems):
+                score += 3.0
+        else:  # issue_match (default)
+            anchor_tokens = {tok.lower() for tok in re.findall(r"[A-Za-z_][A-Za-z0-9_]{2,}", f"{path_l} {sym_l} {snip}")}
+            overlap = len(issue_tokens & anchor_tokens)
+            score += float(overlap)
+            if sym_l and sym_l in issue_tokens:
+                score += 5.0
+
+        # Preserve original Explorer priority as stable tiebreaker
+        return (score, -orig_idx)
+
+    ranked = [a for _, a in sorted(enumerate(anchors), key=_score, reverse=True)][:k]
+    return finding.model_copy(update={"code_anchors": ranked})
+
+
 def render_evidence_anchors_markdown(code_anchors: list[dict[str, Any]]) -> str:
     """Render deterministic verified code anchors for Patcher brief (prevents redundant reading)."""
     if not code_anchors:
