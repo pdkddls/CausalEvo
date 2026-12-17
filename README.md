@@ -9,10 +9,6 @@
 ![Tests](https://img.shields.io/badge/tests-63%20passed-brightgreen?style=flat-square)
 ![Status](https://img.shields.io/badge/status-research%20demo-orange?style=flat-square)
 
-<p>
-  <b>中文</b> | <a href="README_EN.md">English</a> | <a href="docs/TECHNICAL_REPORT.md">技术报告</a>
-</p>
-
 </div>
 
 ---
