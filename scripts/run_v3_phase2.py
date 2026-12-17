@@ -168,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--unseen-protected-usd", type=float, default=0.864)
     parser.add_argument("--per-task-cap-usd", type=float, default=0.045)
     parser.add_argument("--dev-only", action="store_true", help="Stop after Train + Gen-1 + Dev G2 gate without touching Unseen.")
+    parser.add_argument("--unseen-only", type=Path, default=None, help="Load a frozen Gen-1 registry JSON from --dev-only and run ONLY Unseen 16-task 3-arm G3.")
     parser.add_argument("--force-unseen-diagnostic", action="store_true", help="Run Unseen even if Dev G2 fails (clearly labeled diagnostic).")
     args = parser.parse_args(argv)
 
@@ -208,261 +209,74 @@ def main(argv: list[str] | None = None) -> int:
     )
     assert static_loop.shared_config_hash == gen0_loop.shared_config_hash
 
-    # =========================================================================
-    # STAGE 1: TRAIN (10 tasks, shared Pre-Handoff Explorer prefix, Static vs Gen-0)
-    # =========================================================================
-    print(f"[PHASE 2 R2 START] model={cfg_llm.model_name} hard_cap=${args.hard_cap_usd:.2f} train={len(train_ids)} dev={len(dev_ids)} unseen={len(unseen_ids)}", flush=True)
-    train_prefixes: dict[str, tuple[Any, PreHandoffCheckpoint]] = {}
-    train_pairs_raw: list[dict[str, Any]] = []
-    train_observations: list[Observation] = []
-    train_static_arms: dict[str, ArmEvaluationRecord] = {}
-    train_gen0_arms: dict[str, ArmEvaluationRecord] = {}
+    def _safe_reserve(stage: str, desired: Decimal) -> Decimal:
+        """Reserve desired amount if available; otherwise reserve remaining stage headroom (never crash mid-pair!)."""
+        if guard.can_reserve(stage, desired):  # type: ignore[arg-type]
+            return guard.reserve(stage, desired)  # type: ignore[arg-type]
+        if stage == "proposer":
+            rem = max(Decimal("0"), guard.proposer_cap_usd - guard.spent_by_stage["proposer"])
+        elif stage == "dev_train":
+            dev_cap = guard.hard_cap_usd - guard.unseen_protected_usd
+            rem = max(Decimal("0"), dev_cap - guard.spent_by_stage["dev_train"] - guard.spent_by_stage["proposer"] - guard.reserved_usd)
+        else:
+            rem = max(Decimal("0"), guard.hard_cap_usd - guard.total_spent_usd - guard.reserved_usd)
+        if rem > Decimal("0") and guard.can_reserve(stage, rem):  # type: ignore[arg-type]
+            return guard.reserve(stage, rem)  # type: ignore[arg-type]
+        return Decimal("0")
 
-    for tid in train_ids:
-        if tid not in all_swe:
-            continue
-        if not guard.can_reserve("dev_train", Decimal("0.030")):
-            print(f"  [BUDGET GUARD] stopping Train before {tid} to protect Unseen compartment!", flush=True)
-            break
-        swe = all_swe[tid]
-        mat = materialize_swebench_task(swe, args.output_dir / "workspaces", reuse_existing=True)
-
-        r_pre = guard.reserve("dev_train", Decimal("0.010"))
-        prefix_ckpt = static_loop.run_explorer_prefix(
-            task_id=tid,
-            repo=swe.repo,
-            issue_prompt=swe.issue_prompt,
-            base_repo_dir=mat.repo_dir,
-            explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-            split="train",
-            model_config_hash=cfg_llm.model_name,
-            python_executable=str(mat.python_executable) if mat.python_executable else None,
-            pythonpath_sub=mat.pythonpath_sub,
-        )
-        guard.settle("dev_train", r_pre, prefix_ckpt.prefix_cost_usd)
-        dual_ledger.record_shared_prefix(tid, prefix_ckpt.prefix_cost_usd)
-        train_prefixes[tid] = (mat, prefix_ckpt)
-
-        arms_order = ["static", "gen0"]
-        rng.shuffle(arms_order)
-        res_map: dict[str, V3TaskRunOutcome] = {}
-        for arm_key in arms_order:
-            loop = static_loop if arm_key == "static" else gen0_loop
-            r_arm = guard.reserve("dev_train", Decimal("0.018"))
-            out = loop.run_task(
-                task_id=tid,
-                repo=swe.repo,
-                issue_prompt=swe.issue_prompt,
-                base_repo_dir=mat.repo_dir,
-                explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-                patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
-                verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
-                repro_llm_client=client,
-                hidden_eval_fn=mat.hidden_eval_fn,
-                split="train",
-                arm_override=f"V3_{arm_key}",
-                pre_handoff_checkpoint=prefix_ckpt,
-                python_executable=str(mat.python_executable) if mat.python_executable else None,
-                pythonpath_sub=mat.pythonpath_sub,
-            )
-            guard.settle("dev_train", r_arm, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-            dual_ledger.record_shared_branch(tid, arm_key, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-            res_map[arm_key] = out
-            for od in out.observations_log:
-                train_observations.append(Observation(**od))
-
-        st_out, g0_out = res_map["static"], res_map["gen0"]
-        train_static_arms[tid] = st_out.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible)
-        train_gen0_arms[tid] = g0_out.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible)
-        train_pairs_raw.append(
-            {
-                "task_id": tid,
-                "repo": swe.repo,
-                "observable_state": {
-                    "event": "HANDOFF_READY",
-                    "anchor_count": len(prefix_ckpt.finding.code_anchors),
-                    "candidate_files": len(set(prefix_ckpt.finding.suspected_files)),
-                    "has_exact_symbol": prefix_ckpt.has_exact_symbol,
-                    "has_editable_span": prefix_ckpt.has_editable_span,
-                    "has_issue_example": prefix_ckpt.has_issue_example,
-                    "has_neighbor_test": prefix_ckpt.has_neighbor_test,
-                    "issue_contract": prefix_ckpt.issue_contract,
-                },
-                "static": {
-                    "arm": "V3_Static",
-                    "fired_skill_id": None,
-                    "actions_executed": [],
-                    "diff_nonempty": st_out.diff_nonempty,
-                    "repro_passed": st_out.repro_final_passed,
-                    "hidden_passed": st_out.resolved,
-                    "cost_usd": st_out.cost_usd,
-                    "tokens": st_out.tokens,
-                    "modified_files": st_out.modified_files,
-                },
-                "skill": {
-                    "arm": "V3_Gen0",
-                    "fired_skill_id": g0_out.fired_skills[0] if g0_out.fired_skills else None,
-                    "actions_executed": g0_out.applied_primitives,
-                    "diff_nonempty": g0_out.diff_nonempty,
-                    "repro_passed": g0_out.repro_final_passed,
-                    "hidden_passed": g0_out.resolved,
-                    "cost_usd": g0_out.cost_usd,
-                    "tokens": g0_out.tokens,
-                    "modified_files": g0_out.modified_files,
-                },
-            }
-        )
-        print(
-            f"  [TRAIN] {tid:24s} elig={prefix_ckpt.domain_eligible} sym={prefix_ckpt.has_exact_symbol} span={prefix_ckpt.has_editable_span} | "
-            f"Static({st_out.resolved}/{st_out.diff_nonempty}/${st_out.cost_usd:.4f}) vs Gen0({g0_out.resolved}/{g0_out.diff_nonempty}/${g0_out.cost_usd:.4f}) "
-            f"phys=${float(dual_ledger.physical_spend_usd):.4f}",
-            flush=True,
-        )
-
-    # =========================================================================
-    # STAGE 2: CONTRASTIVE TRACE CARDS -> PROPOSER GEN-1 (MAX 2 CANDIDATES) -> G1 REPLAY (3 TASKS/CAND)
-    # =========================================================================
-    train_cards = mine_cards_from_paired_outcomes(
-        train_pairs_raw,
-        decision_event="HANDOFF_READY",
-        exclude_task_ids=set(dev_ids) | set(unseen_ids),
-    )
-    selected_cards = select_balanced_cards_for_proposer(train_cards, max_cards=6)
-    gen0_vs_static_train = compute_r2_pair_metrics(
-        list(train_static_arms.values()), list(train_gen0_arms.values())
-    )
-    parent_feedbacks = [
-        {
-            "parent_skill_id": sk.skill_id,
-            "parent_hash": sk.program_hash,
-            "parent_program": sk.program.model_dump(),
-            "train_metrics_vs_static": gen0_vs_static_train.to_json_dict(),
-        }
-        for sk in gen0_reg.skills
-    ]
-
-    proposer = SkillProposer(client, budget_ledger=budget, model_name=cfg_llm.model_name)
-    r_prop = guard.reserve("proposer", Decimal("0.025"))
-    b1: ProposerBatchResult = proposer.mutate_gen1(
-        parent_feedbacks,
-        selected_cards,
-        generation=1,
-        train_observations=train_observations or None,
-        existing_hashes={sk.program_hash for sk in gen0_reg.skills},
-        max_candidates=2,
-    )
-    guard.settle("proposer", r_prop, to_decimal(f"{b1.cost_usd:.8f}"))
-    dual_ledger.record_proposer_spend(to_decimal(f"{b1.cost_usd:.8f}"))
-    save_skill_lineage(args.output_dir / "skill_lineage.json", [b1])
-    print(f"[PROPOSER GEN-1] accepted_g0={len(b1.accepted_g0)} rejected_g0={len(b1.rejected_g0)} cost=${b1.cost_usd:.5f}", flush=True)
-
-    # Pick up to 3 eligible Train tasks prioritizing Gen-0 diff_harm / failures / efficiency cases for G1 replay
-    elig_train_tids = [t for t, (_, ck) in train_prefixes.items() if ck.domain_eligible]
-    elig_train_tids.sort(
-        key=lambda t: (
-            int(train_static_arms[t].valid_nonempty_diff and (not train_gen0_arms[t].valid_nonempty_diff)),
-            int(not train_gen0_arms[t].solved),
-            int(train_static_arms[t].solved and train_gen0_arms[t].solved),
-        ),
-        reverse=True,
-    )
-    g1_replay_tids = elig_train_tids[:3]
-
-    best_gen1_reg: SkillRegistry | None = None
-    best_g1_verdict = "NO_CANDIDATES"
     g1_audit: list[dict[str, Any]] = []
-
-    for cand in b1.accepted_g0[:2]:
-        cand_reg = _build_gen1_registry(gen0_reg, cand)
-        cand_loop = V3RepairLoop(
-            store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=cand_reg
-        )
-        cand_arms: list[ArmEvaluationRecord] = []
-        base_g0_arms: list[ArmEvaluationRecord] = []
-        static_diffs_g1: dict[str, bool] = {}
-
-        for tid in g1_replay_tids:
-            if not guard.can_reserve("dev_train", Decimal("0.018")):
-                break
-            mat, prefix_ckpt = train_prefixes[tid]
-            swe = all_swe[tid]
-            r_c = guard.reserve("dev_train", Decimal("0.018"))
-            out_c = cand_loop.run_task(
-                task_id=tid,
-                repo=swe.repo,
-                issue_prompt=swe.issue_prompt,
-                base_repo_dir=mat.repo_dir,
-                explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-                patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
-                verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
-                repro_llm_client=client,
-                hidden_eval_fn=mat.hidden_eval_fn,
-                split="train",
-                arm_override=f"V3_G1_{cand.candidate_id}",
-                pre_handoff_checkpoint=prefix_ckpt,
-                python_executable=str(mat.python_executable) if mat.python_executable else None,
-                pythonpath_sub=mat.pythonpath_sub,
-            )
-            guard.settle("dev_train", r_c, to_decimal(f"{out_c.suffix_cost_usd:.8f}"))
-            dual_ledger.record_shared_branch(tid, f"g1_{cand.candidate_id}", to_decimal(f"{out_c.suffix_cost_usd:.8f}"))
-            cand_arms.append(out_c.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-            base_g0_arms.append(train_gen0_arms[tid])
-            static_diffs_g1[tid] = train_static_arms[tid].valid_nonempty_diff
-
-        g1_m = compute_r2_pair_metrics(base_g0_arms, cand_arms, static_diff_by_task=static_diffs_g1)
-        g1_v = evaluate_r2_system_gate(g1_m, G1_FROZEN_R2)
-        g1_audit.append({"candidate_id": cand.candidate_id, "verdict": g1_v, "metrics_vs_gen0": g1_m.to_json_dict()})
-        print(f"  [G1] {cand.candidate_id} verdict={g1_v} wins={g1_m.wins} losses={g1_m.losses} rec_dh={g1_m.recovered_parent_diff_harms}", flush=True)
-        if best_gen1_reg is None or g1_v in {"PASS_SOLVE", "PASS_EFFICIENCY"} or g1_m.recovered_parent_diff_harms >= 1:
-            best_gen1_reg = cand_reg
-            best_g1_verdict = g1_v
-
-    # =========================================================================
-    # STAGE 3: DEV (8 tasks, shared Pre-Handoff Explorer prefix, 3-arm Static/Gen0/Gen1 -> G2)
-    # =========================================================================
-    g2_decision: R2TripletDecision | None = None
     dev_rows: list[dict[str, Any]] = []
-    if best_gen1_reg is not None:
-        gen1_loop = V3RepairLoop(
-            store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=best_gen1_reg
-        )
-        dev_s_arms: list[ArmEvaluationRecord] = []
-        dev_g0_arms: list[ArmEvaluationRecord] = []
-        dev_g1_arms: list[ArmEvaluationRecord] = []
-        dev_elig_map: dict[str, bool] = {}
+    g2_decision: R2TripletDecision | None = None
+    best_gen1_reg: SkillRegistry | None = None
 
-        for tid in dev_ids:
+    if args.unseen_only is not None:
+        from causalevo.v3.gates import load_frozen_registry
+
+        best_gen1_reg, _ = load_frozen_registry(args.unseen_only)
+        print(f"[UNSEEN-ONLY RESUME] loaded Gen-1 registry {args.unseen_only} ({len(best_gen1_reg.skills)} skills)", flush=True)
+    else:
+        # =========================================================================
+        # STAGE 1: TRAIN (10 tasks, shared Pre-Handoff Explorer prefix, Static vs Gen-0)
+        # =========================================================================
+        print(f"[PHASE 2 R2 START] model={cfg_llm.model_name} hard_cap=${args.hard_cap_usd:.2f} train={len(train_ids)} dev={len(dev_ids)} unseen={len(unseen_ids)}", flush=True)
+        train_prefixes: dict[str, tuple[Any, PreHandoffCheckpoint]] = {}
+        train_pairs_raw: list[dict[str, Any]] = []
+        train_observations: list[Observation] = []
+        train_static_arms: dict[str, ArmEvaluationRecord] = {}
+        train_gen0_arms: dict[str, ArmEvaluationRecord] = {}
+
+        for tid in train_ids:
             if tid not in all_swe:
                 continue
-            if not guard.can_reserve("dev_train", Decimal("0.045")):
-                print(f"  [BUDGET GUARD] stopping Dev before {tid} to protect Unseen compartment!", flush=True)
+            if not guard.can_reserve("dev_train", Decimal("0.046")):
+                print(f"  [BUDGET GUARD] stopping Train before {tid} to protect Unseen compartment!", flush=True)
                 break
             swe = all_swe[tid]
             mat = materialize_swebench_task(swe, args.output_dir / "workspaces", reuse_existing=True)
 
-            r_pre = guard.reserve("dev_train", Decimal("0.010"))
+            r_pre = _safe_reserve("dev_train", Decimal("0.010"))
             prefix_ckpt = static_loop.run_explorer_prefix(
                 task_id=tid,
                 repo=swe.repo,
                 issue_prompt=swe.issue_prompt,
                 base_repo_dir=mat.repo_dir,
                 explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
-                split="dev",
+                split="train",
                 model_config_hash=cfg_llm.model_name,
                 python_executable=str(mat.python_executable) if mat.python_executable else None,
                 pythonpath_sub=mat.pythonpath_sub,
             )
             guard.settle("dev_train", r_pre, prefix_ckpt.prefix_cost_usd)
             dual_ledger.record_shared_prefix(tid, prefix_ckpt.prefix_cost_usd)
-            dev_elig_map[tid] = prefix_ckpt.domain_eligible
+            train_prefixes[tid] = (mat, prefix_ckpt)
 
-            arms_order = ["static", "gen0", "gen1"]
+            arms_order = ["static", "gen0"]
             rng.shuffle(arms_order)
-            rmap: dict[str, V3TaskRunOutcome] = {}
-            for ak in arms_order:
-                lp = static_loop if ak == "static" else (gen0_loop if ak == "gen0" else gen1_loop)
-                r_a = guard.reserve("dev_train", Decimal("0.018"))
-                out = lp.run_task(
+            res_map: dict[str, V3TaskRunOutcome] = {}
+            for arm_key in arms_order:
+                loop = static_loop if arm_key == "static" else gen0_loop
+                r_arm = _safe_reserve("dev_train", Decimal("0.018"))
+                out = loop.run_task(
                     task_id=tid,
                     repo=swe.repo,
                     issue_prompt=swe.issue_prompt,
@@ -472,45 +286,272 @@ def main(argv: list[str] | None = None) -> int:
                     verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
                     repro_llm_client=client,
                     hidden_eval_fn=mat.hidden_eval_fn,
-                    split="dev",
-                    arm_override=f"V3_{ak}",
+                    split="train",
+                    arm_override=f"V3_{arm_key}",
                     pre_handoff_checkpoint=prefix_ckpt,
                     python_executable=str(mat.python_executable) if mat.python_executable else None,
                     pythonpath_sub=mat.pythonpath_sub,
                 )
-                guard.settle("dev_train", r_a, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-                dual_ledger.record_shared_branch(tid, ak, to_decimal(f"{out.suffix_cost_usd:.8f}"))
-                rmap[ak] = out
+                guard.settle("dev_train", r_arm, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                dual_ledger.record_shared_branch(tid, arm_key, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                res_map[arm_key] = out
+                for od in out.observations_log:
+                    train_observations.append(Observation(**od))
 
-            dev_s_arms.append(rmap["static"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-            dev_g0_arms.append(rmap["gen0"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-            dev_g1_arms.append(rmap["gen1"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
-            dev_rows.append(
+            st_out, g0_out = res_map["static"], res_map["gen0"]
+            train_static_arms[tid] = st_out.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible)
+            train_gen0_arms[tid] = g0_out.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible)
+            train_pairs_raw.append(
                 {
                     "task_id": tid,
-                    "eligible": prefix_ckpt.domain_eligible,
-                    "static": rmap["static"].to_summary_dict(),
-                    "gen0": rmap["gen0"].to_summary_dict(),
-                    "gen1": rmap["gen1"].to_summary_dict(),
+                    "repo": swe.repo,
+                    "observable_state": {
+                        "event": "HANDOFF_READY",
+                        "anchor_count": len(prefix_ckpt.finding.code_anchors),
+                        "candidate_files": len(set(prefix_ckpt.finding.suspected_files)),
+                        "has_exact_symbol": prefix_ckpt.has_exact_symbol,
+                        "has_editable_span": prefix_ckpt.has_editable_span,
+                        "has_issue_example": prefix_ckpt.has_issue_example,
+                        "has_neighbor_test": prefix_ckpt.has_neighbor_test,
+                        "issue_contract": prefix_ckpt.issue_contract,
+                    },
+                    "static": {
+                        "arm": "V3_Static",
+                        "fired_skill_id": None,
+                        "actions_executed": [],
+                        "diff_nonempty": st_out.diff_nonempty,
+                        "repro_passed": st_out.repro_final_passed,
+                        "hidden_passed": st_out.resolved,
+                        "cost_usd": st_out.cost_usd,
+                        "tokens": st_out.tokens,
+                        "modified_files": st_out.modified_files,
+                    },
+                    "skill": {
+                        "arm": "V3_Gen0",
+                        "fired_skill_id": g0_out.fired_skills[0] if g0_out.fired_skills else None,
+                        "actions_executed": g0_out.applied_primitives,
+                        "diff_nonempty": g0_out.diff_nonempty,
+                        "repro_passed": g0_out.repro_final_passed,
+                        "hidden_passed": g0_out.resolved,
+                        "cost_usd": g0_out.cost_usd,
+                        "tokens": g0_out.tokens,
+                        "modified_files": g0_out.modified_files,
+                    },
                 }
             )
             print(
-                f"  [DEV] {tid:24s} S({rmap['static'].resolved}/${rmap['static'].cost_usd:.4f}) "
-                f"G0({rmap['gen0'].resolved}/${rmap['gen0'].cost_usd:.4f}) "
-                f"G1({rmap['gen1'].resolved}/${rmap['gen1'].cost_usd:.4f}) phys=${float(dual_ledger.physical_spend_usd):.4f}",
+                f"  [TRAIN] {tid:24s} elig={prefix_ckpt.domain_eligible} sym={prefix_ckpt.has_exact_symbol} span={prefix_ckpt.has_editable_span} | "
+                f"Static({st_out.resolved}/{st_out.diff_nonempty}/${st_out.cost_usd:.4f}) vs Gen0({g0_out.resolved}/{g0_out.diff_nonempty}/${g0_out.cost_usd:.4f}) "
+                f"phys=${float(dual_ledger.physical_spend_usd):.4f}",
                 flush=True,
             )
 
-        g2_decision = evaluate_r2_triplet_promotion(
-            dev_s_arms,
-            dev_g0_arms,
-            dev_g1_arms,
-            stage_cfg=G2_FROZEN_R2,
-            evo_cfg=EVOLUTION_GATE_FROZEN_R2,
-            shared_eligible_by_task=dev_elig_map,
-            eligibility_valid=True,
+        # =========================================================================
+        # STAGE 2: CONTRASTIVE TRACE CARDS -> PROPOSER GEN-1 (MAX 2 CANDIDATES) -> G1 REPLAY (3 TASKS/CAND)
+        # =========================================================================
+        train_cards = mine_cards_from_paired_outcomes(
+            train_pairs_raw,
+            decision_event="HANDOFF_READY",
+            exclude_task_ids=set(dev_ids) | set(unseen_ids),
         )
-        print(f"[G2 DEV VERDICT] {g2_decision.verdict} (sys={g2_decision.system_verdict}, evo={g2_decision.evolution_verdict})", flush=True)
+        selected_cards = select_balanced_cards_for_proposer(train_cards, max_cards=6)
+        gen0_vs_static_train = compute_r2_pair_metrics(
+            list(train_static_arms.values()), list(train_gen0_arms.values())
+        )
+        parent_feedbacks = [
+            {
+                "parent_skill_id": sk.skill_id,
+                "parent_hash": sk.program_hash,
+                "parent_program": sk.program.model_dump(),
+                "train_metrics_vs_static": gen0_vs_static_train.to_json_dict(),
+            }
+            for sk in gen0_reg.skills
+        ]
+
+        proposer = SkillProposer(client, budget_ledger=budget, model_name=cfg_llm.model_name)
+        r_prop = _safe_reserve("proposer", Decimal("0.025"))
+        b1: ProposerBatchResult = proposer.mutate_gen1(
+            parent_feedbacks,
+            selected_cards,
+            generation=1,
+            train_observations=train_observations or None,
+            existing_hashes={sk.program_hash for sk in gen0_reg.skills},
+            max_candidates=2,
+        )
+        guard.settle("proposer", r_prop, to_decimal(f"{b1.cost_usd:.8f}"))
+        dual_ledger.record_proposer_spend(to_decimal(f"{b1.cost_usd:.8f}"))
+        save_skill_lineage(args.output_dir / "skill_lineage.json", [b1])
+        print(f"[PROPOSER GEN-1] accepted_g0={len(b1.accepted_g0)} rejected_g0={len(b1.rejected_g0)} cost=${b1.cost_usd:.5f}", flush=True)
+
+        elig_train_tids = [t for t, (_, ck) in train_prefixes.items() if ck.domain_eligible]
+        elig_train_tids.sort(
+            key=lambda t: (
+                int(train_static_arms[t].valid_nonempty_diff and (not train_gen0_arms[t].valid_nonempty_diff)),
+                int(not train_gen0_arms[t].solved),
+                int(train_static_arms[t].solved and train_gen0_arms[t].solved),
+            ),
+            reverse=True,
+        )
+        g1_replay_tids = elig_train_tids[:3]
+
+        for cand in b1.accepted_g0[:2]:
+            cand_reg = _build_gen1_registry(gen0_reg, cand)
+            cand_loop = V3RepairLoop(
+                store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=cand_reg
+            )
+            cand_arms: list[ArmEvaluationRecord] = []
+            base_g0_arms: list[ArmEvaluationRecord] = []
+            static_diffs_g1: dict[str, bool] = {}
+
+            for tid in g1_replay_tids:
+                if not guard.can_reserve("dev_train", Decimal("0.018")):
+                    break
+                mat, prefix_ckpt = train_prefixes[tid]
+                swe = all_swe[tid]
+                r_c = _safe_reserve("dev_train", Decimal("0.018"))
+                out_c = cand_loop.run_task(
+                    task_id=tid,
+                    repo=swe.repo,
+                    issue_prompt=swe.issue_prompt,
+                    base_repo_dir=mat.repo_dir,
+                    explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
+                    patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
+                    verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
+                    repro_llm_client=client,
+                    hidden_eval_fn=mat.hidden_eval_fn,
+                    split="train",
+                    arm_override=f"V3_G1_{cand.candidate_id}",
+                    pre_handoff_checkpoint=prefix_ckpt,
+                    python_executable=str(mat.python_executable) if mat.python_executable else None,
+                    pythonpath_sub=mat.pythonpath_sub,
+                )
+                guard.settle("dev_train", r_c, to_decimal(f"{out_c.suffix_cost_usd:.8f}"))
+                dual_ledger.record_shared_branch(tid, f"g1_{cand.candidate_id}", to_decimal(f"{out_c.suffix_cost_usd:.8f}"))
+                cand_arms.append(out_c.to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+                base_g0_arms.append(train_gen0_arms[tid])
+                static_diffs_g1[tid] = train_static_arms[tid].valid_nonempty_diff
+
+            g1_m = compute_r2_pair_metrics(base_g0_arms, cand_arms, static_diff_by_task=static_diffs_g1)
+            g1_v = evaluate_r2_system_gate(g1_m, G1_FROZEN_R2)
+            g1_audit.append({"candidate_id": cand.candidate_id, "verdict": g1_v, "metrics_vs_gen0": g1_m.to_json_dict()})
+            print(f"  [G1] {cand.candidate_id} verdict={g1_v} wins={g1_m.wins} losses={g1_m.losses} rec_dh={g1_m.recovered_parent_diff_harms}", flush=True)
+            if best_gen1_reg is None or g1_v in {"PASS_SOLVE", "PASS_EFFICIENCY"} or g1_m.recovered_parent_diff_harms >= 1:
+                best_gen1_reg = cand_reg
+
+        if best_gen1_reg is not None:
+            reg_payload = {
+                "registry_version": best_gen1_reg.registry_version,
+                "registry_hash": best_gen1_reg.registry_hash,
+                "gate_config": {"max_registry_size": 2},
+                "skills": [
+                    {
+                        "skill_id": s.skill_id,
+                        "level": s.level,
+                        "program_hash": s.program_hash,
+                        "parent_hash": s.parent_hash,
+                        "hypothesis": s.hypothesis,
+                        "evidence_summary": s.evidence_summary,
+                        "program": s.program.model_dump(),
+                    }
+                    for s in best_gen1_reg.skills
+                ],
+            }
+            (args.output_dir / "frozen_gen1_registry.json").write_text(
+                json.dumps(reg_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+            )
+
+        # =========================================================================
+        # STAGE 3: DEV (8 tasks, shared Pre-Handoff Explorer prefix, 3-arm Static/Gen0/Gen1 -> G2)
+        # =========================================================================
+        if best_gen1_reg is not None:
+            gen1_loop = V3RepairLoop(
+                store=store, artifacts=artifacts, checkpoints=checkpoints, budget=budget, shared_config=shared_cfg, registry=best_gen1_reg
+            )
+            dev_s_arms: list[ArmEvaluationRecord] = []
+            dev_g0_arms: list[ArmEvaluationRecord] = []
+            dev_g1_arms: list[ArmEvaluationRecord] = []
+            dev_elig_map: dict[str, bool] = {}
+
+            for tid in dev_ids:
+                if tid not in all_swe:
+                    continue
+                if not guard.can_reserve("dev_train", Decimal("0.045")):
+                    print(f"  [BUDGET GUARD] stopping Dev before {tid} to protect Unseen compartment!", flush=True)
+                    break
+                swe = all_swe[tid]
+                mat = materialize_swebench_task(swe, args.output_dir / "workspaces", reuse_existing=True)
+
+                r_pre = _safe_reserve("dev_train", Decimal("0.010"))
+                prefix_ckpt = static_loop.run_explorer_prefix(
+                    task_id=tid,
+                    repo=swe.repo,
+                    issue_prompt=swe.issue_prompt,
+                    base_repo_dir=mat.repo_dir,
+                    explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
+                    split="dev",
+                    model_config_hash=cfg_llm.model_name,
+                    python_executable=str(mat.python_executable) if mat.python_executable else None,
+                    pythonpath_sub=mat.pythonpath_sub,
+                )
+                guard.settle("dev_train", r_pre, prefix_ckpt.prefix_cost_usd)
+                dual_ledger.record_shared_prefix(tid, prefix_ckpt.prefix_cost_usd)
+                dev_elig_map[tid] = prefix_ckpt.domain_eligible
+
+                arms_order = ["static", "gen0", "gen1"]
+                rng.shuffle(arms_order)
+                rmap: dict[str, V3TaskRunOutcome] = {}
+                for ak in arms_order:
+                    lp = static_loop if ak == "static" else (gen0_loop if ak == "gen0" else gen1_loop)
+                    r_a = _safe_reserve("dev_train", Decimal("0.018"))
+                    out = lp.run_task(
+                        task_id=tid,
+                        repo=swe.repo,
+                        issue_prompt=swe.issue_prompt,
+                        base_repo_dir=mat.repo_dir,
+                        explorer_factory=lambda: OpenAIRolePolicy(client, role="explorer"),
+                        patcher_factory=lambda: OpenAIRolePolicy(client, role="patcher"),
+                        verifier_factory=lambda: OpenAIRolePolicy(client, role="verifier"),
+                        repro_llm_client=client,
+                        hidden_eval_fn=mat.hidden_eval_fn,
+                        split="dev",
+                        arm_override=f"V3_{ak}",
+                        pre_handoff_checkpoint=prefix_ckpt,
+                        python_executable=str(mat.python_executable) if mat.python_executable else None,
+                        pythonpath_sub=mat.pythonpath_sub,
+                    )
+                    guard.settle("dev_train", r_a, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                    dual_ledger.record_shared_branch(tid, ak, to_decimal(f"{out.suffix_cost_usd:.8f}"))
+                    rmap[ak] = out
+
+                dev_s_arms.append(rmap["static"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+                dev_g0_arms.append(rmap["gen0"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+                dev_g1_arms.append(rmap["gen1"].to_arm_evaluation_record(eligible_override=prefix_ckpt.domain_eligible))
+                dev_rows.append(
+                    {
+                        "task_id": tid,
+                        "eligible": prefix_ckpt.domain_eligible,
+                        "static": rmap["static"].to_summary_dict(),
+                        "gen0": rmap["gen0"].to_summary_dict(),
+                        "gen1": rmap["gen1"].to_summary_dict(),
+                    }
+                )
+                print(
+                    f"  [DEV] {tid:24s} S({rmap['static'].resolved}/${rmap['static'].cost_usd:.4f}) "
+                    f"G0({rmap['gen0'].resolved}/${rmap['gen0'].cost_usd:.4f}) "
+                    f"G1({rmap['gen1'].resolved}/${rmap['gen1'].cost_usd:.4f}) phys=${float(dual_ledger.physical_spend_usd):.4f}",
+                    flush=True,
+                )
+
+            g2_decision = evaluate_r2_triplet_promotion(
+                dev_s_arms,
+                dev_g0_arms,
+                dev_g1_arms,
+                stage_cfg=G2_FROZEN_R2,
+                evo_cfg=EVOLUTION_GATE_FROZEN_R2,
+                shared_eligible_by_task=dev_elig_map,
+                eligibility_valid=True,
+            )
+            print(f"[G2 DEV VERDICT] {g2_decision.verdict} (sys={g2_decision.system_verdict}, evo={g2_decision.evolution_verdict})", flush=True)
 
     # =========================================================================
     # STAGE 4: UNSEEN (16 fresh tasks, 100% independent end-to-end 3-arm -> G3)
@@ -524,8 +565,10 @@ def main(argv: list[str] | None = None) -> int:
     run_unseen = (
         (not args.dev_only)
         and best_gen1_reg is not None
-        and g2_decision is not None
-        and (g2_decision.promoted or args.force_unseen_diagnostic)
+        and (
+            args.unseen_only is not None
+            or (g2_decision is not None and (g2_decision.promoted or args.force_unseen_diagnostic))
+        )
     )
     if run_unseen and best_gen1_reg is not None:
         gen1_loop = V3RepairLoop(
@@ -550,7 +593,7 @@ def main(argv: list[str] | None = None) -> int:
             rmap = {}
             for ak in arms_order:
                 lp = static_loop if ak == "static" else (gen0_loop if ak == "gen0" else gen1_loop)
-                r_u = guard.reserve("unseen", Decimal("0.018"))
+                r_u = _safe_reserve("unseen", Decimal("0.018"))
                 out = lp.run_task(
                     task_id=tid,
                     repo=swe.repo,
