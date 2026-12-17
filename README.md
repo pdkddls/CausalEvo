@@ -5,8 +5,13 @@
 **让多个 AI Agent 分工修复真实代码仓库的 Bug，并从执行轨迹中自动进化协作技能**
 
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue?style=flat-square&logo=python&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 ![Tests](https://img.shields.io/badge/tests-63%20passed-brightgreen?style=flat-square)
 ![Status](https://img.shields.io/badge/status-research%20demo-orange?style=flat-square)
+
+<p>
+  <b>中文</b> | <a href="README_EN.md">English</a> | <a href="docs/TECHNICAL_REPORT.md">技术报告</a>
+</p>
 
 </div>
 
@@ -220,3 +225,7 @@ docs/              # 技术报告
 ## 🙏 致谢
 
 本项目的评测基于 [SWE-bench](https://github.com/swe-bench/SWE-bench)，执行适配参考了 [mini-swe-agent](https://github.com/SWE-agent/mini-swe-agent)，工具层基于 [Model Context Protocol](https://github.com/modelcontextprotocol/python-sdk)。
+
+## 🪪 License
+
+本项目采用 [MIT License](LICENSE) 开源。
