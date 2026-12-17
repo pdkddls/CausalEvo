@@ -351,3 +351,54 @@ def test_repro_builder_bounded_base_calibration_and_tripartite_audit(tmp_path: P
     assert tri.base_valid is True
     assert tri.bad_patch_status == "VALID_TARGET_FAIL"
     assert tri.gold_patch_status == "PASSED"
+
+
+def test_constrained_read_proxy_wrapper_enforces_limit_and_scope() -> None:
+    from causalevo.runtime.role_runner import MCPToolCallResult
+    from causalevo.v3.primitives import ConstrainedReadProxyWrapper
+
+    class _DummyProxy:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def list_allowed_tools(self, role: str):
+            return []
+
+        def authorize_artifact(self, **kw):
+            pass
+
+        def get_authorized_artifacts_map(self, **kw):
+            return {}
+
+        def load_authorized_artifacts_map(self, **kw):
+            pass
+
+        def call_tool(self, *, tool_name: str, arguments: dict, **kw):
+            self.calls.append(f"{tool_name}:{arguments.get('path', '')}")
+            return MCPToolCallResult(
+                tool_name=tool_name, allowed=True, succeeded=True, raw_output="ok", compact_output="ok"
+            )
+
+    inner = _DummyProxy()
+    wrapped = ConstrainedReadProxyWrapper(inner, max_reads=1, scope="anchors", anchor_files={"src/a.py"})
+    # 1. Read outside anchor file -> blocked immediately without incrementing reads_used
+    r_out = wrapped.call_tool(
+        run_id="r", step_idx=0, role="patcher", tool_name="read_file_lines", arguments={"path": "src/other.py"}
+    )
+    assert r_out.allowed is False and r_out.error == "CONSTRAIN_READS_LIMIT"
+    # 2. First read inside anchor file -> allowed
+    r_ok = wrapped.call_tool(
+        run_id="r", step_idx=1, role="patcher", tool_name="read_file_lines", arguments={"path": "src/a.py"}
+    )
+    assert r_ok.allowed is True and wrapped.reads_used == 1
+    # 3. Second read inside anchor file -> blocked (max_reads=1)
+    r_cap = wrapped.call_tool(
+        run_id="r", step_idx=2, role="patcher", tool_name="read_file_lines", arguments={"path": "src/a.py"}
+    )
+    assert r_cap.allowed is False and wrapped.reads_blocked == 2
+    # 4. Edit tool is NEVER blocked by constrain_reads
+    r_edit = wrapped.call_tool(
+        run_id="r", step_idx=3, role="patcher", tool_name="apply_file_edit", arguments={"path": "src/a.py"}
+    )
+    assert r_edit.allowed is True
+

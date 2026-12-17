@@ -121,6 +121,15 @@ def execute_repro_script(
         "    print('CAUSALEVO_SIG=AssertionError:' + repr(_e)[:160])\n"
         "    traceback.print_exc()\n"
         "    sys.exit(11)\n"
+        "except SystemExit as _e:\n"
+        "    _code = _e.code if isinstance(_e.code, int) else 1\n"
+        "    if _code == 0:\n"
+        "        print('CAUSALEVO_KIND=PASSED')\n"
+        "        print('CAUSALEVO_SIG=PASSED')\n"
+        "        sys.exit(0)\n"
+        "    print('CAUSALEVO_KIND=SYSTEM_EXIT:' + str(_code))\n"
+        "    print('CAUSALEVO_SIG=SystemExit:' + str(_code))\n"
+        "    sys.exit(13)\n"
         "except (ImportError, ModuleNotFoundError, SyntaxError) as _e:\n"
         "    print('CAUSALEVO_KIND=IMPORT_ERROR')\n"
         "    print('CAUSALEVO_SIG=' + type(_e).__name__ + ':' + repr(_e)[:160])\n"
@@ -309,16 +318,36 @@ def build_and_calibrate_repro(
     anchors_md = render_evidence_anchors_markdown(finding.code_anchors)
     neighbors_txt = ", ".join((neighbor_tests or [])[:4]) or "none"
 
+    strategy_hints = {
+        "issue_example": (
+            "Focus faithfully on the core scenario described in the issue."
+        ),
+        "boundary_case": (
+            "Test BOTH the core issue scenario AND 2-3 closely related boundary/edge variations directly implied by "
+            "the issue contract (e.g., negative/empty/duplicate/nested/order-sensitive/CLI-exit inputs), without "
+            "inventing unrelated features."
+        ),
+        "exception_contract": (
+            "Verify exact exception class, message/error handling, or clean non-crashing behavior specified by the issue."
+        ),
+        "existing_test_variant": (
+            "Mirror the exact API calling style used by the repository's existing test suite (avoid guessing internal signatures)."
+        ),
+    }
+    strat_guidance = strategy_hints.get(strategy, strategy_hints["issue_example"])
+
     sys_msg = (
         "You are an expert Python test engineer writing ONE minimal standalone reproduction script for a bug report.\n"
         "Strict rules:\n"
         "1. Rely ONLY on the public issue description and the verified base repository code anchors.\n"
         "2. Do NOT modify repository files or require network access. Use tempfile.TemporaryDirectory() if files/dirs are needed.\n"
-        "3. Print `print('CAUSALEVO_ASSERTION_REACHED')` IMMEDIATELY BEFORE exercising the buggy call / final assertion.\n"
-        "4. On the buggy Base repo, the script MUST fail with AssertionError (or the exact unhandled bug exception if the issue reports a crash).\n"
-        "5. On a correct fix, the script MUST exit cleanly with code 0.\n"
-        "6. Keep assertions strictly faithful to the issue description — do NOT invent extra unrelated requirements!\n"
-        "7. Respond with JSON ONLY:\n"
+        "3. If calling CLI entrypoints that call sys.exit(), catch SystemExit explicitly and assert on exit code / stderr.\n"
+        "4. Print `print('CAUSALEVO_ASSERTION_REACHED')` IMMEDIATELY BEFORE exercising the buggy call / final assertion.\n"
+        "5. On the buggy Base repo, the script MUST fail with AssertionError (or the exact unhandled bug exception if the issue reports a crash).\n"
+        "6. On a correct fix, the script MUST exit cleanly with code 0.\n"
+        "7. Keep assertions strictly faithful to the issue description — do NOT invent extra unrelated requirements!\n"
+        f"8. Strategy guidance ({strategy}): {strat_guidance}\n"
+        "9. Respond with JSON ONLY:\n"
         '{"issue_requirement": "...", "expected_behavior": "...", "bug_manifests_as": "assertion"|"exception", "script": "<valid python>"}'
     )
     user_msg = (
@@ -347,7 +376,9 @@ def build_and_calibrate_repro(
         return None
 
     bug_mode = str(parsed.get("bug_manifests_as", "assertion")).lower()
-    allowed_kinds = ("ASSERTION", "EXPECTED_EXCEPTION") if "exc" in bug_mode else ("ASSERTION", "EXPECTED_EXCEPTION")
+    # Strict contract: only accept unhandled exception as VALID_TARGET_FAIL when the contract explicitly expects an exception!
+    # Otherwise an accidental call-site TypeError/AttributeError triggers 1-round Base calibration instead of false VALID_TARGET_FAIL!
+    allowed_kinds = ("ASSERTION", "EXPECTED_EXCEPTION") if "exc" in bug_mode else ("ASSERTION",)
     contract = ReproContract(
         issue_requirement=str(parsed.get("issue_requirement", ""))[:300],
         expected_behavior=str(parsed.get("expected_behavior", ""))[:300],
