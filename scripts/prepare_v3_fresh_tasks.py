@@ -64,17 +64,18 @@ def _verify_one_task(
     *,
     mirror_root: Path,
     env_root: Path,
-    timeout_seconds: float = 45.0,
-) -> dict[str, Any] | None:
+    tmp_root: Path,
+    timeout_seconds: float = 30.0,
+) -> tuple[dict[str, Any] | None, str]:
     repo = str(row["repo"])
     iid = str(row["instance_id"])
     slug = _REPO_ENV_SLUG.get(repo)
     if not slug:
-        return None
+        return None, "unknown_repo"
     mirror_path = mirror_root / f"{repo.replace('/', '__')}.git"
     py_exe = env_root / slug / "Scripts" / "python.exe"
     if not mirror_path.exists() or not py_exe.exists():
-        return None
+        return None, "missing_mirror_or_env"
 
     f2p = _parse_json_list(row.get("FAIL_TO_PASS") or row.get("fail_to_pass"))
     p2p = _parse_json_list(row.get("PASS_TO_PASS") or row.get("pass_to_pass"))
@@ -82,16 +83,19 @@ def _verify_one_task(
     gold_patch = str(row.get("patch") or "")
     test_files = _extract_test_files(test_patch)
     if not f2p or not test_patch.strip() or not gold_patch.strip():
-        return None
+        return None, "missing_fields"
 
-    with tempfile.TemporaryDirectory(prefix=f"causalevo_gv_{iid[:18]}_") as tmp:
+    tmp_root.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix=f"gv_{iid[:16]}_", dir=str(tmp_root)) as tmp:
         repo_dir = Path(tmp) / "repo"
         t_extract = time.perf_counter()
         try:
             _extract_commit_via_archive(mirror_path, str(row["base_commit"]), repo_dir)
-            _init_single_commit_repo(repo_dir, f"base {iid}")
-        except Exception:
-            return None
+            # Only `git init` is needed for `git apply`; skip 3k-file git commit during fast verification!
+            subprocess.run(["git", "init", "-q"], cwd=str(repo_dir), check=True)
+            subprocess.run(["git", "config", "core.autocrlf", "false"], cwd=str(repo_dir), check=True)
+        except Exception as exc:
+            return None, f"extract_err:{type(exc).__name__}"
         write_tree_ms = round((time.perf_counter() - t_extract) * 1000.0, 2)
 
         pp_sub = _pythonpath_sub_for_repo(repo_dir)
@@ -125,15 +129,15 @@ def _verify_one_task(
             check=False,
         )
         if ap_test.returncode != 0:
-            return None
+            return None, "test_patch_apply_fail"
         t0 = time.perf_counter()
         try:
-            p_base = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, timeout=timeout_seconds, check=False)
+            p_base = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired:
-            return None
+            return None, "base_timeout"
         pre_secs = round(time.perf_counter() - t0, 2)
         if p_base.returncode == 0:
-            return None  # Base already passed -> invalid!
+            return None, "base_already_passed"
 
         # 2. Apply gold_patch on top -> MUST PASS (rc == 0)
         ap_gold = subprocess.run(
@@ -144,15 +148,17 @@ def _verify_one_task(
             check=False,
         )
         if ap_gold.returncode != 0:
-            return None
+            return None, "gold_patch_apply_fail"
         t1 = time.perf_counter()
         try:
-            p_gold = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, timeout=timeout_seconds, check=False)
+            p_gold = subprocess.run(cmd, cwd=str(repo_dir), env=env, capture_output=True, text=True, timeout=timeout_seconds, check=False)
         except subprocess.TimeoutExpired:
-            return None
+            return None, "gold_timeout"
         post_secs = round(time.perf_counter() - t1, 2)
         if p_gold.returncode != 0:
-            return None
+            tail = ((p_gold.stdout or "") + "\n" + (p_gold.stderr or "")).strip().splitlines()
+            hint = tail[-1][:90] if tail else f"rc={p_gold.returncode}"
+            return None, f"gold_fail:{hint}"
 
         return {
             "instance_id": iid,
@@ -171,7 +177,7 @@ def _verify_one_task(
             "pre_fail_seconds": pre_secs,
             "post_pass_seconds": post_secs,
             "write_tree_ms": write_tree_ms,
-        }
+        }, "ok"
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -180,6 +186,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--out-fresh", type=Path, default=Path(r"D:\causalevo_data\swebench_cache\verified_windows_tasks_v3_fresh.json"))
     parser.add_argument("--out-merged", type=Path, default=Path(r"D:\causalevo_data\swebench_cache\verified_windows_tasks_v3_all.json"))
     parser.add_argument("--max-per-repo", type=int, default=8)
+    parser.add_argument("--append-repo", type=str, default="", help="Append additional verified tasks for a single repo onto existing --out-fresh.")
     args = parser.parse_args(argv)
 
     used: set[str] = set()
@@ -193,6 +200,11 @@ def main(argv: list[str] | None = None) -> int:
     existing_verified = json.loads(DEFAULT_SWEBENCH_MANIFEST.read_text(encoding="utf-8"))
     used.update(r["instance_id"] for r in existing_verified)
 
+    verified_fresh: list[dict[str, Any]] = []
+    if args.append_repo and args.out_fresh.exists():
+        verified_fresh = json.loads(args.out_fresh.read_text(encoding="utf-8"))
+        used.update(r["instance_id"] for r in verified_fresh)
+
     raw = json.loads(args.raw_tasks.read_text(encoding="utf-8"))
     by_repo: dict[str, list[dict[str, Any]]] = {}
     for r in raw:
@@ -202,18 +214,27 @@ def main(argv: list[str] | None = None) -> int:
         by_repo.setdefault(repo, []).append(r)
 
     # Prefer higher-repairability repos first (flask, pylint, requests, sphinx, sympy)
-    repo_order = ["pallets/flask", "pylint-dev/pylint", "psf/requests", "sphinx-doc/sphinx", "sympy/sympy"]
-    verified_fresh: list[dict[str, Any]] = []
+    repo_order = (
+        [args.append_repo]
+        if args.append_repo
+        else ["pallets/flask", "pylint-dev/pylint", "psf/requests", "sphinx-doc/sphinx", "sympy/sympy"]
+    )
     counts: Counter[str] = Counter()
 
+    tmp_root = Path(r"D:\causalevo_data\_tmp_gv")
     for repo in repo_order:
         cands = by_repo.get(repo, [])
         print(f"\n[GOLD-VERIFY] {repo}: {len(cands)} untouched candidates (target <= {args.max_per_repo})", flush=True)
-        for row in cands:
+        for row in cands[: max(args.max_per_repo * 3, 12)]:
             if counts[repo] >= args.max_per_repo:
                 break
             iid = row["instance_id"]
-            res = _verify_one_task(row, mirror_root=DEFAULT_SWEBENCH_MIRRORS, env_root=DEFAULT_SWEBENCH_ENVS)
+            res, reason = _verify_one_task(
+                row,
+                mirror_root=DEFAULT_SWEBENCH_MIRRORS,
+                env_root=DEFAULT_SWEBENCH_ENVS,
+                tmp_root=tmp_root,
+            )
             if res is not None:
                 verified_fresh.append(res)
                 counts[repo] += 1
@@ -222,7 +243,7 @@ def main(argv: list[str] | None = None) -> int:
                     flush=True,
                 )
             else:
-                print(f"  [SKIP] {iid}", flush=True)
+                print(f"  [SKIP] {iid:28s} reason={reason}", flush=True)
 
     args.out_fresh.parent.mkdir(parents=True, exist_ok=True)
     args.out_fresh.write_text(json.dumps(verified_fresh, indent=2, ensure_ascii=False), encoding="utf-8")
