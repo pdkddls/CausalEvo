@@ -72,7 +72,16 @@ class InterventionPromptWrapper:
             self._applied = True
             self.applied_count += 1
             msg_content = f"[ORACLE-FREE INTERVENTION: {self.operator_name}]\n{self.instruction}"
-            augmented_messages = [*compiled.messages, {"role": "user", "content": msg_content}]
+            if compiled.messages and compiled.messages[-1]["role"] == "user":
+                augmented_messages = [
+                    *compiled.messages[:-1],
+                    {
+                        "role": "user",
+                        "content": compiled.messages[-1]["content"] + "\n\n" + msg_content,
+                    },
+                ]
+            else:
+                augmented_messages = [*compiled.messages, {"role": "user", "content": msg_content}]
             added_chars = len(msg_content)
             new_raw = compiled.metrics.raw_chars + added_chars
             new_compiled = compiled.metrics.compiled_chars + added_chars

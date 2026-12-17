@@ -107,11 +107,20 @@ class RoleMCPProxy:
         role_allowlist: dict[str, set[str]] | None = None,
         tool_timeout_seconds: float = 60.0,
         max_output_chars: int = 4000,
+        python_executable: str | None = None,
+        pythonpath_sub: str = ".",
     ) -> None:
         self.repo_dir = Path(repo_dir).resolve()
         self.store = store
         self.artifacts = artifacts
-        self.mcp_server = mcp_server or build_swe_mcp_server(self.repo_dir, self.artifacts)
+        self.python_executable = python_executable
+        self.pythonpath_sub = pythonpath_sub
+        self.mcp_server = mcp_server or build_swe_mcp_server(
+            self.repo_dir,
+            self.artifacts,
+            python_executable=python_executable,
+            pythonpath_sub=pythonpath_sub,
+        )
         self.role_allowlist = {
             k: set(v) for k, v in (role_allowlist or DEFAULT_ROLE_TOOL_ALLOWLIST).items()
         }
@@ -284,8 +293,9 @@ class RoleMCPProxy:
         for key in ("path", "subdir", "target"):
             val = arguments.get(key)
             if isinstance(val, str) and val.strip():
+                check_val = val.split("::", 1)[0].strip() if (tool_name == "run_pytest" and key == "target") else val
                 try:
-                    safe_resolve_in_repo(self.repo_dir, val)
+                    safe_resolve_in_repo(self.repo_dir, check_val)
                 except PermissionError as exc:
                     return str(exc)
 

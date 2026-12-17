@@ -507,11 +507,13 @@ class DeterministicController:
         else:
             self.budget.register_branch_limits(branch_run_id, ckpt.remaining_budget)
 
-        # Bind a fresh branch-isolated RoleMCPProxy & restore authorized artifact grants
+        # Bind a fresh branch-isolated RoleMCPProxy (preserving repo Python runtime!) & restore grants
         branch_proxy = RoleMCPProxy(
             repo_dir=restored.branch_dir,
             store=self.store,
             artifacts=self.artifacts,
+            python_executable=getattr(self.mcp_proxy, "python_executable", None),
+            pythonpath_sub=getattr(self.mcp_proxy, "pythonpath_sub", "."),
         )
         branch_proxy.load_authorized_artifacts_map(
             root_run_id=root_run_id,

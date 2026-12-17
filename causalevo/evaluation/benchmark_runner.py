@@ -28,6 +28,7 @@ from causalevo.evaluation.metrics import (
     compute_recovery_curve,
     paired_comparison,
 )
+from causalevo.evaluation.swebench_suite import MaterializedTask
 from causalevo.evaluation.task_suite import (
     BenchmarkTask,
     get_default_benchmark_tasks,
@@ -122,11 +123,14 @@ class CrossRepoBenchmarkRunner:
         output_dir: str | Path,
         mode: Literal["simulated", "live"] = "simulated",
         llm_client: OpenAICompatibleChatClient | None = None,
-        tasks: list[BenchmarkTask] | None = None,
+        tasks: list[Any] | None = None,
+        task_materializer: Callable[[Any, Path], MaterializedTask] | None = None,
         experiment_id: str = "causalevo_w5_bench",
         max_extra_cost_usd: float = 0.05,
         max_extra_tokens: int = 25_000,
         max_total_cost_usd: float | None = None,
+        max_turns_per_role: int = 8,
+        max_patch_attempts: int = 1,
         top_k: int = 1,
         seed: int = 42,
     ) -> None:
@@ -138,13 +142,17 @@ class CrossRepoBenchmarkRunner:
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.mode = mode
         self.llm_client = llm_client
-        self.tasks = tasks or get_default_benchmark_tasks()
+        self.tasks = tasks if tasks is not None else get_default_benchmark_tasks()
+        self.task_materializer = task_materializer
         self.experiment_id = experiment_id
         self.max_extra_cost_usd = max_extra_cost_usd
         self.max_extra_tokens = max_extra_tokens
         self.max_total_cost_usd = max_total_cost_usd
+        self.max_turns_per_role = max_turns_per_role
+        self.max_patch_attempts = max_patch_attempts
         self.top_k = top_k
         self.seed = seed
+        self._reuse_existing_b1 = False
 
         self.store = SQLiteStore(self.output_dir / "causalevo_bench.db")
         self.artifacts = ContentAddressedArtifactStore(self.output_dir / "artifacts")
@@ -189,27 +197,92 @@ class CrossRepoBenchmarkRunner:
             return make_openai_llm_judge(self.llm_client)
         return make_simulated_llm_judge()
 
+    def _materialize_task(self, task: Any, *, reuse_existing: bool = False) -> MaterializedTask:
+        if self.task_materializer is not None:
+            try:
+                return self.task_materializer(task, self.output_dir, reuse_existing=reuse_existing)  # type: ignore[call-arg]
+            except TypeError:
+                return self.task_materializer(task, self.output_dir)
+        repo_dir, hidden_eval = materialize_task_repo(task, self.output_dir)
+        return MaterializedTask(repo_dir=repo_dir, hidden_eval_fn=hidden_eval)
+
     def _run_initial_split(
-        self, split_tasks: list[BenchmarkTask]
-    ) -> list[tuple[BenchmarkTask, FailedTaskSpec, DeterministicController, Callable[[Path], bool]]]:
+        self, split_tasks: list[Any]
+    ) -> list[tuple[Any, FailedTaskSpec, DeterministicController, Callable[[Path], bool]]]:
         failed_items: list[
-            tuple[BenchmarkTask, FailedTaskSpec, DeterministicController, Callable[[Path], bool]]
+            tuple[Any, FailedTaskSpec, DeterministicController, Callable[[Path], bool]]
         ] = []
+        reuse_existing_b1 = self._reuse_existing_b1
+        existing_main_by_key: dict[tuple[str, str, str], Any] = {}
+        if reuse_existing_b1:
+            for r in self.store.list_runs():
+                if r.branch_id == "main":
+                    existing_main_by_key[(r.split, r.repo, r.task_id)] = r
+
         for task in split_tasks:
+            db_split = {"train": "train", "dev": "val", "heldout": "test"}[task.split]
+            existing_run = existing_main_by_key.get((db_split, task.repo, task.task_id))
+            if reuse_existing_b1 and existing_run is not None:
+                if self.mode == "live":
+                    print(
+                        f"[B1 REUSE {task.split:7s}] {task.task_id:28s} status={existing_run.status:16s} "
+                        f"resolved={existing_run.resolved}",
+                        flush=True,
+                    )
+                if existing_run.resolved:
+                    continue
+                ckpts = self.store.list_checkpoints(existing_run.run_id)
+                if not ckpts:
+                    continue
+                mat = self._materialize_task(task, reuse_existing=True)
+                proxy = RoleMCPProxy(
+                    repo_dir=mat.repo_dir,
+                    store=self.store,
+                    artifacts=self.artifacts,
+                    python_executable=mat.python_executable,
+                    pythonpath_sub=mat.pythonpath_sub,
+                )
+                controller = DeterministicController(
+                    store=self.store,
+                    artifacts=self.artifacts,
+                    checkpoints=self.checkpoints,
+                    budget=self.budget,
+                    mcp_proxy=proxy,
+                    repo_dir=mat.repo_dir,
+                    max_patch_attempts=self.max_patch_attempts,
+                    max_turns_per_role=self.max_turns_per_role,
+                )
+                spec = FailedTaskSpec(
+                    task_id=task.task_id,
+                    repo=task.repo,
+                    failed_run_id=existing_run.run_id,
+                    branch_id="main",
+                    issue_prompt=task.issue_prompt,
+                    first_checkpoint_id=ckpts[0].checkpoint_id,
+                )
+                failed_items.append((task, spec, controller, mat.hidden_eval_fn))
+                continue
+
             self._check_global_cost_cap(f"B1[{task.split}:{task.task_id}]")
-            repo_dir, hidden_eval = materialize_task_repo(task, self.output_dir)
-            proxy = RoleMCPProxy(repo_dir=repo_dir, store=self.store, artifacts=self.artifacts)
+            mat = self._materialize_task(task, reuse_existing=False)
+            proxy = RoleMCPProxy(
+                repo_dir=mat.repo_dir,
+                store=self.store,
+                artifacts=self.artifacts,
+                python_executable=mat.python_executable,
+                pythonpath_sub=mat.pythonpath_sub,
+            )
             controller = DeterministicController(
                 store=self.store,
                 artifacts=self.artifacts,
                 checkpoints=self.checkpoints,
                 budget=self.budget,
                 mcp_proxy=proxy,
-                repo_dir=repo_dir,
-                max_patch_attempts=1,
+                repo_dir=mat.repo_dir,
+                max_patch_attempts=self.max_patch_attempts,
+                max_turns_per_role=self.max_turns_per_role,
             )
             exp_f, pat_f, ver_f = self._policy_factories(task)
-            db_split = {"train": "train", "dev": "val", "heldout": "test"}[task.split]
             res = controller.run_task(
                 task_id=task.task_id,
                 repo=task.repo,
@@ -218,8 +291,15 @@ class CrossRepoBenchmarkRunner:
                 patcher_policy=pat_f(),
                 verifier_policy=ver_f(),
                 split=db_split,
-                hidden_eval_fn=hidden_eval,
+                hidden_eval_fn=mat.hidden_eval_fn,
             )
+            if self.mode == "live":
+                print(
+                    f"[B1 {task.split:7s}] {task.task_id:28s} status={res.run_record.status:16s} "
+                    f"hidden={res.hidden_eval_passed} tokens={res.budget_summary.total_tokens} "
+                    f"usd=${res.budget_summary.model_cost_usd:.5f} cum_usd=${self.store.total_spent_usd():.5f}",
+                    flush=True,
+                )
             if not res.run_record.resolved:
                 ckpts = self.store.list_checkpoints(res.run_record.run_id)
                 if not ckpts:
@@ -232,7 +312,7 @@ class CrossRepoBenchmarkRunner:
                     issue_prompt=task.issue_prompt,
                     first_checkpoint_id=ckpts[0].checkpoint_id,
                 )
-                failed_items.append((task, spec, controller, hidden_eval))
+                failed_items.append((task, spec, controller, mat.hidden_eval_fn))
         return failed_items
 
     def _eval_ranker_on_items(
@@ -258,6 +338,13 @@ class CrossRepoBenchmarkRunner:
                 experiment_id=self.experiment_id,
             )
             outcomes.append(out)
+            if self.mode == "live":
+                print(
+                    f"[EVAL {ranker.name:28s}] {task.task_id:24s} sel={out.selected_recovered} "
+                    f"ora={out.oracle_recovered} term={out.termination_reason} "
+                    f"usd=${out.extra_cost_usd:.5f} cum_usd=${self.store.total_spent_usd():.5f}",
+                    flush=True,
+                )
         return outcomes
 
     def run(
@@ -266,6 +353,9 @@ class CrossRepoBenchmarkRunner:
         lambda_grid: list[float] | None = None,
         l2_alpha: float = 0.25,
         collect_top_k: int = 5,
+        b1_only: bool = False,
+        reuse_existing_b1: bool = False,
+        reuse_existing_train_collection: bool = False,
     ) -> BenchmarkReport:
         lambdas = [0.0, 2.0, 10.0] if lambda_grid is None else list(lambda_grid)
         if not lambdas:
@@ -284,27 +374,49 @@ class CrossRepoBenchmarkRunner:
         base_policy = self.evolver.ensure_baseline_policy_registered()
         r4_heuristic = LinearPolicyRanker(base_policy)
 
+        self._reuse_existing_b1 = reuse_existing_b1
         # --- STAGE 1: Train split initial runs + offline Control/Treatment counterfactual collection ---
         train_failed = self._run_initial_split(train_tasks)
-        for idx, (task, spec, controller, hidden_eval) in enumerate(train_failed):
-            self._check_global_cost_cap(f"collect_counterfactual[{task.task_id}]")
-            suite = RecoveryBaselineSuite(store=self.store, controller=controller)
-            exp_f, pat_f, ver_f = self._policy_factories(task)
-            suite.collect_counterfactual_data(
-                spec=spec,
-                ranker=r4_heuristic,
-                explorer_factory=exp_f,
-                patcher_factory=pat_f,
-                verifier_factory=ver_f,
-                hidden_eval_fn=hidden_eval,
-                selector=EpsilonExplorationSelector(epsilon=1.0, seed=self.seed + idx),
-                top_k=collect_top_k,
-                n_control=1,
-                n_treatment=1,
-                split="train",
+        existing_train_task_ids: set[str] = set()
+        if reuse_existing_train_collection:
+            for rec in self.evolver.load_isolated_training_records(
+                train_repos=train_repos,
+                held_out_repos=dev_repos | heldout_repos,
                 experiment_id=self.experiment_id,
-                pair_seed=self.seed + idx,
-            )
+            ):
+                existing_train_task_ids.add(rec.task_id)
+        if not b1_only:
+            for idx, (task, spec, controller, hidden_eval) in enumerate(train_failed):
+                if reuse_existing_train_collection and task.task_id in existing_train_task_ids:
+                    if self.mode == "live":
+                        print(f"[COLLECT REUSE] {task.task_id:28s} reusing persisted train records", flush=True)
+                    continue
+                self._check_global_cost_cap(f"collect_counterfactual[{task.task_id}]")
+                suite = RecoveryBaselineSuite(store=self.store, controller=controller)
+                exp_f, pat_f, ver_f = self._policy_factories(task)
+                recs = suite.collect_counterfactual_data(
+                    spec=spec,
+                    ranker=r4_heuristic,
+                    explorer_factory=exp_f,
+                    patcher_factory=pat_f,
+                    verifier_factory=ver_f,
+                    hidden_eval_fn=hidden_eval,
+                    selector=EpsilonExplorationSelector(epsilon=1.0, seed=self.seed + idx),
+                    top_k=collect_top_k,
+                    n_control=1,
+                    n_treatment=1,
+                    split="train",
+                    experiment_id=self.experiment_id,
+                    pair_seed=self.seed + idx,
+                )
+                if self.mode == "live":
+                    n_pos = sum(1 for r in recs if r.recovery_record.label == "PositiveEffect")
+                    n_rec = sum(1 for r in recs if (r.recovery_record.treatment_pass_rate or 0.0) > 0.0)
+                    print(
+                        f"[COLLECT train] {task.task_id:28s} candidates={len(recs)} "
+                        f"trt_recovered={n_rec} pos_effect={n_pos} cum_usd=${self.store.total_spent_usd():.5f}",
+                        flush=True,
+                    )
 
         # --- STAGE 2: Dev split lambda Pareto sweep & strict promotion gate ---
         dev_failed = self._run_initial_split(dev_tasks)
@@ -323,7 +435,10 @@ class CrossRepoBenchmarkRunner:
         lift_ablation_pol: PolicySnapshot | None = None
         no_ips_ablation_pol: PolicySnapshot | None = None
 
-        if len(valid_train_recs) < self.evolver.min_train_records:
+        if b1_only:
+            evolution_status = "skipped_b1_only"
+            promotion_reason = "skipped: --b1-only calibration pass"
+        elif len(valid_train_recs) < self.evolver.min_train_records:
             evolution_status = "skipped_insufficient_train_data"
             promotion_reason = (
                 f"skipped: only {len(valid_train_recs)} valid train counterfactual records "
@@ -416,8 +531,8 @@ class CrossRepoBenchmarkRunner:
         curves_json: dict[str, list[dict[str, Any]]] = {}
         comparisons: list[dict[str, Any]] = []
 
-        if not heldout_failed:
-            heldout_status = "skipped_no_failures"
+        if b1_only or not heldout_failed:
+            heldout_status = "skipped_b1_only" if b1_only else "skipped_no_failures"
             method_names = [
                 "R0_global_retry",
                 "R1_last_step",
@@ -432,26 +547,22 @@ class CrossRepoBenchmarkRunner:
                 method_names.append("R5_ablation_control_lift")
             if no_ips_ablation_pol is not None:
                 method_names.append("R5_ablation_no_ips")
-            e2e = compute_end_to_end_resolution(
-                total_tasks=heldout_total,
-                b1_resolved=heldout_b1_resolved,
-                recovery_outcomes=[],
-            )
+            b1_rate = round(heldout_b1_resolved / float(heldout_total), 4) if heldout_total > 0 else None
             for mname in method_names:
                 method_summary[mname] = {
                     "n_total_tasks": heldout_total,
                     "n_b1_resolved": heldout_b1_resolved,
-                    "n_failed_tasks": 0,
+                    "n_failed_tasks": len(heldout_failed),
                     "selected_recovery_rate": None,
                     "oracle_recovery_rate": None,
-                    "end_to_end_resolution_rate": e2e.end_to_end_resolution_rate,
+                    "end_to_end_resolution_rate": b1_rate,
                     "n_public_selected": 0,
                     "n_false_recoveries": 0,
                     "false_recovery_rate": None,
                     "mean_extra_cost_usd": None,
                     "mean_extra_tokens": None,
                     "per_task_selected": {},
-                    "status": "skipped_no_failures",
+                    "status": heldout_status,
                 }
         else:
             heldout_status = "completed"

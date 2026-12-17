@@ -32,8 +32,8 @@ DEFAULT_ROLE_POLICIES: dict[str, RoleViewPolicy] = {
             "behind the issue using read-only MCP tools. Output a structured FindingPacket with exact "
             "file paths and line numbers. Never attempt to edit files."
         ),
-        max_context_chars=24_000,
-        keep_recent_observations=2,
+        max_context_chars=28_000,
+        keep_recent_observations=4,
         allow_patcher_cot=False,
     ),
     "patcher": RoleViewPolicy(
@@ -43,8 +43,8 @@ DEFAULT_ROLE_POLICIES: dict[str, RoleViewPolicy] = {
             "workspace edit MCP tools based on the Issue and Explorer's FindingPacket. "
             "You are strictly forbidden from modifying or skipping test files."
         ),
-        max_context_chars=28_000,
-        keep_recent_observations=2,
+        max_context_chars=32_000,
+        keep_recent_observations=4,
         allow_patcher_cot=True,
     ),
     "verifier": RoleViewPolicy(
@@ -55,7 +55,7 @@ DEFAULT_ROLE_POLICIES: dict[str, RoleViewPolicy] = {
             "real test execution results, then emit an objective VerifyVerdict (pass/retry/stop)."
         ),
         max_context_chars=24_000,
-        keep_recent_observations=2,
+        keep_recent_observations=3,
         allow_patcher_cot=False,
     ),
 }
@@ -193,6 +193,8 @@ class RoleContextCompiler:
         patch_proposal: PatchProposal | None = None,
         previous_verdict: VerifyVerdict | None = None,
         recalled_artifact_count: int = 0,
+        local_turn: int | None = None,
+        max_turns: int | None = None,
     ) -> CompiledContext:
         policy = self.policies[role]
         messages: list[dict[str, str]] = []
@@ -271,6 +273,26 @@ class RoleContextCompiler:
                 obs_text = turn.compact_observation
 
             messages.append({"role": "user", "content": obs_text})
+
+        # Append lightweight turn-budget reminder ONLY to the latest user message (preserves prefix cache!)
+        if local_turn is not None and max_turns is not None and max_turns > 0 and messages:
+            rem = max(0, max_turns - 1 - local_turn)
+            if rem == 0:
+                reminder = (
+                    f"\n\n[BUDGET NOTICE: FINAL TURN {local_turn + 1}/{max_turns} for {role}. "
+                    "You MUST set done=true NOW and emit your final structured output (finding / patch_summary / verdict).]"
+                )
+            elif rem <= 2:
+                action_hint = (
+                    "apply your edit with apply_file_edit soon"
+                    if role == "patcher"
+                    else ("emit your FindingPacket soon" if role == "explorer" else "run_pytest and emit your verdict soon")
+                )
+                reminder = f"\n\n[Turn {local_turn + 1}/{max_turns} ({rem} turns left for {role}; {action_hint}.)]"
+            else:
+                reminder = ""
+            if reminder and messages[-1]["role"] == "user":
+                messages[-1] = {"role": "user", "content": messages[-1]["content"] + reminder}
 
         # 4. Enforce hard character budget: drop older turns first, then truncate oversized blocks
         compiled_chars = sum(len(m["content"]) for m in messages)

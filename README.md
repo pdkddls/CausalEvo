@@ -83,9 +83,10 @@ causalevo/
 │   ├── conformance_test.py        # 10-invariant zero-LLM snapshot conformance harness
 │   ├── fault_injection.py         # Controlled single-point Pass->Fail injection harness
 │   ├── baselines.py               # Online recover_under_budget (R0..R5) & offline collector
-│   ├── metrics.py                 # Recovery@B attempt curves, log-space McNemar, paired bootstrap CI
-│   ├── task_suite.py              # 10-task 3-split repo-isolated SWE suite (external hidden tests)
-│   └── benchmark_runner.py        # Stage 1 (train) -> Stage 2 (dev Pareto/gate) -> Stage 3 (heldout)
+│   ├── metrics.py                 # Recovery@B attempt curves, False Recovery, E2E, log-space McNemar
+│   ├── task_suite.py              # 10-task 3-split synthetic SWE suite (external hidden tests)
+│   ├── swebench_suite.py          # Zero-Docker local SWE-bench Verified/Lite harness (5 pure-Python repos)
+│   └── benchmark_runner.py        # Stage 1 (train) -> Stage 2 (dev Pareto/gate) -> Stage 3 (heldout R0..R5)
 └── dashboard/
     ├── data_loader.py             # SQLite & benchmark report query layer
     ├── server.py                  # Local-only ThreadingHTTPServer REST API
@@ -137,22 +138,40 @@ python -m venv .venv
 
 > **Honest Scope Disclosure**: The table above is generated under `--mode simulated` (multi-failure-mode deterministic policies validating the end-to-end pipeline, graph extraction, IPS evolution, Pareto gating, and cross-repo generalization mechanics; $n=4$ held-out tasks gives paired `R5 vs R4`: 3 wins / 0 losses, exact McNemar $p=0.2500$, bootstrap 95% CI `[+25%, +100%]`). Live LLM generalization requires running `--mode live` across larger real SWE task sets.
 
-### 4. Run Live LLM Pilot (DeepSeek / OpenAI / Qwen / OpenRouter)
+### 4. Live LLM SWE-bench Verified/Lite Pilot (`deepseek/deepseek-chat`)
 
 Copy `.env.example` to `.env`, set `CAUSALEVO_MODEL` and the **matching provider-bound key** (`DEEPSEEK_API_KEY`, `DASHSCOPE_API_KEY`, `OPENAI_API_KEY`, or `OPENROUTER_API_KEY` — cross-provider key fallback is strictly blocked), then follow the 3-level live pilot ladder:
 
 ```powershell
-# Level 1 (~20 tokens): verify auth, wire model, JSON protocol & usage reporting
+# Level 1 (~50 tokens): verify auth, wire model, JSON protocol & usage reporting
 .\.venv\Scripts\python.exe scripts\run_benchmark.py --live-preflight --env-file .env
 
 # Level 2 (1 task, isolated run dir, hard $0.50 cap): verify real 3-role MCP execution & hidden eval
 .\.venv\Scripts\python.exe scripts\run_benchmark.py --live-smoke --env-file .env --output-dir .causalevo_data/live_smoke --max-total-cost-usd 0.50
 
-# Level 3 (full 3-split live cross-repo pilot with global USD stop-loss & dual metrics)
-.\.venv\Scripts\python.exe scripts\run_benchmark.py --mode live --env-file .env --output-dir .causalevo_data/live_bench --max-total-cost-usd 1.00
+# Level 3 (real SWE-bench Verified/Lite cross-repo pilot across 5 disjoint repos with global USD stop-loss)
+.\.venv\Scripts\python.exe scripts\run_benchmark.py --mode live --suite swebench --env-file .env --output-dir D:\causalevo_data\live_swebench_v2 --max-tasks-per-split "train=8,dev=4,heldout=8" --max-extra-cost-usd 0.04 --max-extra-tokens 160000 --max-total-cost-usd 2.00
 ```
 
-> **Live-Pilot Safeguards**: `RoleContextCompiler` injects exact MCP v2 JSON parameter schemas (`path`, `old_text`, `new_text`, `target`, `extra_args`) into every role prompt; `RoleMCPProxy` validates arguments against live MCP schemas before execution; `CrossRepoBenchmarkRunner` reports **Dual Metrics** (Conditional `Recovery@B` marked `N/A` when 0 failures + End-to-End Resolution), **`False Recovery Rate`** ($P(\text{Hidden Fail}\mid\text{Public Pass})$), and strong baselines (`R1b_last_effective_write`, `R1c_last_patcher`, `R5_ablation_no_ips`).
+**Measured Live `deepseek/deepseek-chat` SWE-bench Pilot (`swebench_live_v2`, 20 verified tasks across 5 strictly disjoint repos, total spend `\$1.1842`)**:
+- `train=['psf/requests', 'sympy/sympy']` (`4/8` B1 failed → 12 paired Control/Treatment records: `PositiveEffect=1`, `NegativeEffect=1`, `Recovered=3`, `Inconclusive=7`; `ESS=12.0`)
+- `dev=['pylint-dev/pylint']` (`3/4` B1 failed → promoted `evolved_rec_lam2_0`)
+- `heldout=['pallets/flask', 'sphinx-doc/sphinx']` (`2/8` B1 solved, `6/8` natural failures evaluated identically across 10 methods under `top_k=1`, `$0.04` / `160K` tokens cap):
+
+| Method | Cond. Recovery (`n=6`) | End-to-End (`n=8`) | False Recovery | Mean Extra USD | Recovered Unseen Task(s) |
+|---|---:|---:|---:|---:|---|
+| `R0_global_retry` | **33.33%** | **50.00%** | 50.00% | $0.014816 | `sphinx-11445`, `sphinx-10466` |
+| `R1_last_step` | 0.00% | 25.00% | N/A | $0.000860 | — |
+| `R1b_last_effective_write` | 16.67% | 37.50% | **0.00%** | **$0.004654** | `sphinx-10466` |
+| `R1c_last_patcher` | 16.67% | 37.50% | 50.00% | $0.006675 | `sphinx-10466` |
+| `R2_random` | 16.67% | 37.50% | 50.00% | $0.011514 | `sphinx-10466` |
+| `R3_llm_judge` | 16.67% | 37.50% | 50.00% | $0.006601 | `sphinx-10466` |
+| `R4_dependency_graph_heuristic` | 0.00% | 25.00% | N/A | $0.003021 | — |
+| `R5_evolved_recovery_budget` | 16.67% | 37.50% | 50.00% | $0.015078 | **`sphinx-11445`** |
+| `R5_ablation_control_lift` | 0.00% | 25.00% | 100.00% | $0.002403 | — |
+| `R5_ablation_no_ips` | 16.67% | 37.50% | 50.00% | $0.015576 | `sphinx-10466` |
+
+> **Honest Live Pilot Analysis**: On unseen repositories, `R5_evolved_recovery_budget` outperformed `R1_last_step`, `R4_heuristic`, and `R5_control_lift` (`16.67%` vs `0.00%`) and was the **only non-restart ranker to recover `sphinx-doc__sphinx-11445`** (an upstream zero-edit failure). Conversely, `R1b_last_effective_write` recovered the downstream Patcher bug `sphinx-doc__sphinx-10466` at 1/3 the cost (`$0.00465`) with `0%` false recovery, and `R0_global_retry` recovered both (`33.33%`). At `n=6` held-out failures (`p=1.0`), this pilot reveals the exact v2 priorities: (1) adding trajectory edit-presence & error-semantic features so the policy routes upstream vs downstream failures selectively, and (2) lowering the `50%` real-world `False Recovery Rate`.
 
 ### 5. Launch the Interactive Dashboard
 

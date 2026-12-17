@@ -194,6 +194,8 @@ class RoleRunner:
                 patch_proposal=patch_proposal,
                 previous_verdict=previous_verdict,
                 recalled_artifact_count=recalled_count,
+                local_turn=local_turn,
+                max_turns=max_turns,
             )
             last_compiled = compiled
 

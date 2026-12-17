@@ -43,6 +43,7 @@ ALLOWED_PYTEST_FLAGS: set[str] = {
     "-vv",
     "-x",
     "--tb=short",
+    "--tb=long",
     "--tb=line",
     "--tb=no",
     "--maxfail=1",
@@ -111,12 +112,35 @@ def _is_regular_non_symlink(path: Path) -> bool:
     return stat.S_ISREG(st.st_mode)
 
 
+PYTEST_NODE_SUFFIX_RE = re.compile(r"^[A-Za-z0-9_.\[\], \-=/()]+$")
+
+
+def validate_pytest_target(root: Path, target: str) -> str:
+    """Validate a workspace pytest file/dir path OR node ID (`path/to/test.py::TestCls::test_fn`)."""
+    t_clean = target.strip()
+    if t_clean.startswith("-"):
+        raise PermissionError(f"Pytest target must be a workspace path, not a flag: {t_clean!r}")
+    parts = t_clean.split("::")
+    file_part = parts[0].strip()
+    resolved = safe_resolve_in_repo(root, file_part)
+    if not resolved.exists():
+        raise FileNotFoundError(f"Pytest target not found: {file_part!r}")
+    rel_file = resolved.relative_to(root).as_posix()
+    if len(parts) == 1:
+        return rel_file
+    for seg in parts[1:]:
+        if not seg or seg.startswith("-") or not PYTEST_NODE_SUFFIX_RE.match(seg):
+            raise PermissionError(f"Invalid pytest node selector segment: {seg!r}")
+    return "::".join([rel_file, *parts[1:]])
+
+
 def build_swe_mcp_server(
     repo_dir: str | Path,
     artifacts: ContentAddressedArtifactStore,
     *,
     server_name: str = "causalevo-swe-mcp",
     python_executable: str | None = None,
+    pythonpath_sub: str = ".",
 ) -> MCPServer:
     """Create a standard MCP v2 server exposing strictly bounded, non-shell SWE tools."""
     root = Path(repo_dir).resolve()
@@ -158,7 +182,10 @@ def build_swe_mcp_server(
     def search_text(query: str, subdir: str = ".", max_hits: int = 40) -> str:
         """Search regex/text query across workspace files under relative subdir (default '.', up to max_hits)."""
         base = safe_resolve_in_repo(root, subdir)
-        regex = re.compile(query)
+        try:
+            regex = re.compile(query)
+        except re.error:
+            regex = re.compile(re.escape(query))
         results: list[str] = []
         for p in sorted(base.rglob("*")):
             if any(part in SKIP_DIRS for part in p.relative_to(root).parts):
@@ -238,15 +265,21 @@ def build_swe_mcp_server(
             raise PermissionError(f"Modifying protected test/config file is forbidden: {rel}")
         if not _is_regular_non_symlink(target):
             raise FileNotFoundError(f"Regular file not found: {rel}")
-        content = target.read_text(encoding="utf-8")
-        count = content.count(old_text)
+        raw_bytes = target.read_bytes()
+        newline_style = "\r\n" if b"\r\n" in raw_bytes else "\n"
+        content = raw_bytes.decode("utf-8").replace("\r\n", "\n")
+        old_norm = old_text.replace("\r\n", "\n")
+        new_norm = new_text.replace("\r\n", "\n")
+        count = content.count(old_norm)
         if count == 0:
             raise ValueError(f"old_text not found in {rel}")
         if count > 1:
             raise ValueError(f"old_text matched {count} times in {rel}; provide more context")
-        updated = content.replace(old_text, new_text, 1)
-        target.write_text(updated, encoding="utf-8")
-        return f"EDITED {rel} (-{len(old_text)} chars, +{len(new_text)} chars)"
+        updated = content.replace(old_norm, new_norm, 1)
+        if newline_style == "\r\n":
+            updated = updated.replace("\n", "\r\n")
+        target.write_bytes(updated.encode("utf-8"))
+        return f"EDITED {rel} (-{len(old_norm)} chars, +{len(new_norm)} chars)"
 
     @mcp.tool()
     def git_diff(path: str = "") -> str:
@@ -262,24 +295,41 @@ def build_swe_mcp_server(
 
     @mcp.tool()
     def run_pytest(target: str = "", extra_args: str = "-q") -> str:
-        """Run pytest on repo-relative target path (empty for all) with space-separated allowlisted extra_args (e.g. '-q', '-v', '-x', '--tb=short')."""
+        """Run pytest on repo-relative target path or node ID (e.g. 'tests/test_a.py::test_fn') with allowlisted extra_args (e.g. '-q', '-v', '-x', '--tb=short', '-k expr')."""
         cmd = [py_exe, "-m", "pytest"]
-        for tok in extra_args.split():
+        tokens = extra_args.split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "-k":
+                if i + 1 >= len(tokens):
+                    raise PermissionError("Flag '-k' requires a keyword expression")
+                expr_parts: list[str] = []
+                i += 1
+                while i < len(tokens) and not tokens[i].startswith("-"):
+                    piece = tokens[i].strip("'\"")
+                    if not piece or not re.match(r"^[A-Za-z0-9_()]+$", piece):
+                        raise PermissionError(f"Disallowed pytest -k token: {tokens[i]!r}")
+                    expr_parts.append(piece)
+                    i += 1
+                if not expr_parts:
+                    raise PermissionError("Flag '-k' requires a keyword expression")
+                cmd.extend(["-k", " ".join(expr_parts)])
+                continue
             if tok not in ALLOWED_PYTEST_FLAGS:
                 raise PermissionError(f"Disallowed pytest flag: {tok!r}")
             cmd.append(tok)
+            i += 1
         if target:
-            t_clean = target.strip()
-            if t_clean.startswith("-"):
-                raise PermissionError(f"Pytest target must be a workspace path, not a flag: {t_clean!r}")
-            resolved = safe_resolve_in_repo(root, t_clean)
-            if not resolved.exists():
-                raise FileNotFoundError(f"Pytest target not found: {t_clean!r}")
-            # Note: pytest positional separation without shell interpretation
-            cmd.append(resolved.relative_to(root).as_posix())
+            cmd.append(validate_pytest_target(root, target))
+        env = os.environ.copy()
+        pp = str((root / pythonpath_sub).resolve())
+        env["PYTHONPATH"] = pp + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
+        env["PYTHONIOENCODING"] = "utf-8"
         proc = subprocess.run(
             cmd,
             cwd=str(root),
+            env=env,
             capture_output=True,
             text=True,
             encoding="utf-8",

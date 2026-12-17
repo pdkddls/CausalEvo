@@ -130,6 +130,13 @@ class RecoveryBaselineSuite:
                 if res is not None and res.restored_branch is not None:
                     res.restored_branch.cleanup()
 
+            if res.run_record.status == "error":
+                err_detail = str(res.run_record.metadata.get("error", ""))
+                if any(tok in err_detail for tok in ("URLError", "SSLError", "SSLEOFError", "LLMHTTPError", "TimeoutError")):
+                    raise RuntimeError(
+                        f"Transport error during R0 recovery for {spec.task_id}: {err_detail}"
+                    )
+
             total_cost += float(res.budget_summary.model_cost_usd)
             total_tokens += int(res.budget_summary.total_tokens)
             hidden_ok = bool(res.hidden_eval_passed)
@@ -311,6 +318,12 @@ class RecoveryBaselineSuite:
                     research_ctrl_cost += float(ctrl_run.budget_summary.model_cost_usd)
 
                 trt_run = ev.treatment_runs[0]
+                if trt_run.run_record.status == "error":
+                    err_detail = str(trt_run.run_record.metadata.get("error", ""))
+                    if any(tok in err_detail for tok in ("URLError", "SSLError", "SSLEOFError", "LLMHTTPError", "TimeoutError")):
+                        raise RuntimeError(
+                            f"Transport error during {ranker.name} recovery for {spec.task_id}: {err_detail}"
+                        )
                 total_cost += float(trt_run.budget_summary.model_cost_usd)
                 total_tokens += int(trt_run.budget_summary.total_tokens)
 

@@ -13,6 +13,13 @@ from causalevo.evaluation.benchmark_runner import (
     GlobalBudgetStopError,
 )
 from causalevo.evaluation.budget import BudgetExceededError, BudgetLedger, UnknownModelPricingError
+from causalevo.evaluation.swebench_suite import (
+    DEFAULT_SWEBENCH_ENVS,
+    DEFAULT_SWEBENCH_MANIFEST,
+    DEFAULT_SWEBENCH_MIRRORS,
+    load_verified_swebench_tasks,
+    materialize_swebench_task,
+)
 from causalevo.evaluation.task_suite import (
     get_default_benchmark_tasks,
     materialize_task_repo,
@@ -221,6 +228,38 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--model", type=str, default=None, help="Override CAUSALEVO_MODEL in live mode.")
     parser.add_argument("--provider", type=str, default=None, help="Override CAUSALEVO_PROVIDER in live mode.")
     parser.add_argument("--wire-model", type=str, default=None, help="Override CAUSALEVO_WIRE_MODEL in live mode.")
+    parser.add_argument(
+        "--suite",
+        choices=["synthetic", "swebench"],
+        default="synthetic",
+        help="Task suite: 10-task built-in synthetic suite OR verified local SWE-bench suite.",
+    )
+    parser.add_argument("--swebench-manifest", type=Path, default=DEFAULT_SWEBENCH_MANIFEST)
+    parser.add_argument("--swebench-mirrors", type=Path, default=DEFAULT_SWEBENCH_MIRRORS)
+    parser.add_argument("--swebench-envs", type=Path, default=DEFAULT_SWEBENCH_ENVS)
+    parser.add_argument(
+        "--max-tasks-per-split",
+        type=str,
+        default="",
+        help="Optional split caps for swebench, e.g. 'train=8,dev=5,heldout=8'.",
+    )
+    parser.add_argument("--max-turns-per-role", type=int, default=8)
+    parser.add_argument("--collect-top-k", type=int, default=4)
+    parser.add_argument(
+        "--b1-only",
+        action="store_true",
+        help="Run only initial B1 passes across train/dev/heldout to calibrate natural failure rate.",
+    )
+    parser.add_argument(
+        "--reuse-existing-b1",
+        action="store_true",
+        help="Reuse already-persisted B1 main runs in --output-dir without re-spending on B1.",
+    )
+    parser.add_argument(
+        "--reuse-existing-train-collection",
+        action="store_true",
+        help="Reuse already-persisted Stage-1 train counterfactual records in --output-dir.",
+    )
     parser.add_argument("--experiment-id", type=str, default="causalevo_w5_bench")
     parser.add_argument("--top-k", type=int, default=1)
     parser.add_argument("--max-extra-cost-usd", type=float, default=0.05)
@@ -297,19 +336,57 @@ def main(argv: list[str] | None = None) -> int:
         print("[CLI ERROR] --lambdas must specify at least one numeric value.", file=sys.stderr)
         return EXIT_CONFIG_OR_PROTOCOL
 
+    tasks_arg = None
+    materializer_arg = None
+    if args.suite == "swebench":
+        if eff_mode != "live":
+            print(
+                "[CLI ERROR] --suite swebench requires --mode live (real repositories have no simulated policy).",
+                file=sys.stderr,
+            )
+            return EXIT_CONFIG_OR_PROTOCOL
+        caps: dict[str, int] | None = None
+        if args.max_tasks_per_split.strip():
+            caps = {}
+            for tok in args.max_tasks_per_split.split(","):
+                if "=" in tok:
+                    sk, sv = tok.split("=", 1)
+                    caps[sk.strip()] = int(sv.strip())
+        tasks_arg = load_verified_swebench_tasks(
+            manifest_path=args.swebench_manifest,
+            mirror_root=args.swebench_mirrors,
+            env_root=args.swebench_envs,
+            max_per_split=caps,
+        )
+        if not tasks_arg:
+            print("[CLI ERROR] No verified SWE-bench tasks loaded from manifest.", file=sys.stderr)
+            return EXIT_CONFIG_OR_PROTOCOL
+        materializer_arg = materialize_swebench_task
+        print(f"[SWEBENCH SUITE] loaded {len(tasks_arg)} verified tasks across splits", flush=True)
+
     runner = CrossRepoBenchmarkRunner(
         output_dir=args.output_dir,
         mode=eff_mode,  # type: ignore[arg-type]
         llm_client=llm_client,
+        tasks=tasks_arg,
+        task_materializer=materializer_arg,
         experiment_id=args.experiment_id,
         max_extra_cost_usd=args.max_extra_cost_usd,
         max_extra_tokens=args.max_extra_tokens,
         max_total_cost_usd=max_total_cost,
+        max_turns_per_role=args.max_turns_per_role,
         top_k=args.top_k,
         seed=args.seed,
     )
     try:
-        report = runner.run(lambda_grid=lambda_grid, l2_alpha=args.l2_alpha)
+        report = runner.run(
+            lambda_grid=lambda_grid,
+            l2_alpha=args.l2_alpha,
+            collect_top_k=args.collect_top_k,
+            b1_only=args.b1_only,
+            reuse_existing_b1=args.reuse_existing_b1,
+            reuse_existing_train_collection=args.reuse_existing_train_collection,
+        )
     except GlobalBudgetStopError as exc:
         print(f"[GLOBAL COST STOP-LOSS] {exc}", file=sys.stderr)
         return EXIT_BUDGET_OR_BILLING

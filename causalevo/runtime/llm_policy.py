@@ -5,6 +5,7 @@ import math
 import os
 import random
 import re
+import ssl
 import time
 import urllib.error
 import urllib.parse
@@ -145,7 +146,7 @@ class LLMConfig:
     temperature: float | None = 0.0
     max_tokens: int = 2048
     timeout_seconds: float = 90.0
-    max_retries: int = 2
+    max_retries: int = 5
     capabilities: ModelCapabilities | None = None
     strict_usage: bool = True
     allow_insecure_http: bool = False
@@ -475,7 +476,7 @@ class OpenAICompatibleChatClient:
     def _is_retryable(self, exc: Exception) -> tuple[bool, float | None]:
         if isinstance(exc, LLMHTTPError):
             return (exc.status_code in _RETRYABLE_HTTP_STATUS), exc.retry_after
-        if isinstance(exc, (urllib.error.URLError, TimeoutError, ConnectionError)):
+        if isinstance(exc, (urllib.error.URLError, ssl.SSLError, TimeoutError, ConnectionError, OSError)):
             return True, None
         return False, None
 
@@ -521,9 +522,9 @@ class OpenAICompatibleChatClient:
                 if not retryable or attempt >= self.config.max_retries:
                     raise
                 backoff = (
-                    min(retry_after, 10.0)
+                    min(retry_after, 15.0)
                     if retry_after is not None
-                    else min(1.5 * (2**attempt) + random.uniform(0.0, 0.3), 8.0)
+                    else min(1.5 * (2**attempt) + random.uniform(0.0, 0.5), 15.0)
                 )
                 self._sleep(backoff)
 
